@@ -30,54 +30,36 @@ def _posixify(name: str) -> str:
 
 
 def _safecall(func: t.Callable[P, R]) -> t.Callable[P, R | None]:
-    """Wraps a function so that it swallows exceptions.
-
-    :meta private:
-    """
-
     def wrapper(*args: P.args, **kwargs: P.kwargs) -> R | None:
         try:
             return func(*args, **kwargs)
         except Exception:
-            pass
-        return None
+            return None
 
     return update_wrapper(wrapper, func)
 
 
 def make_str(value: t.Any) -> str:
-    """Converts a value into a valid string."""
-    if isinstance(value, bytes):
-        try:
-            return value.decode(sys.getfilesystemencoding())
-        except UnicodeError:
-            return value.decode("utf-8", "replace")
-    return str(value)
+    if not isinstance(value, bytes):
+        return str(value)
+    try:
+        return value.decode(sys.getfilesystemencoding())
+    except UnicodeError:
+        return value.decode("utf-8", "replace")
 
 
 def _make_default_short_help(help: str, max_length: int = 45) -> str:
-    """Returns a condensed version of help string.
-
-    :meta private:
-    """
-    # Consider only the first paragraph and collapse newlines, tabs and spaces.
     words = help.partition("\n\n")[0].split()
 
-    # The first paragraph started with a "no rewrap" marker, ignore it.
-    if words and words[0] == "\b":
-        words = words[1:]
+    # A leading "\b" marks a paragraph that is not rewrapped.
+    if words[:1] == ["\b"]:
+        del words[0]
 
-    if not words:
-        return ""
-
-    last_index = len(words) - 1
-
-    # A period ends a sentence when it closes the text, or when the next word
-    # does not start in lowercase. A lowercase word continues the sentence, so
-    # the period belongs to an abbreviation such as "vs.".
-    for i, word in enumerate(words):
-        if word.endswith(".") and (i == last_index or not words[i + 1][0].islower()):
-            words = words[: i + 1]
+    # Cut after the first sentence. A period before a lower case word belongs
+    # to an abbreviation such as "vs." and does not end it.
+    for end, word in enumerate(words, 1):
+        if word.endswith(".") and (end == len(words) or not words[end][0].islower()):
+            del words[end:]
             break
 
     text = " ".join(words)
@@ -85,24 +67,18 @@ def _make_default_short_help(help: str, max_length: int = 45) -> str:
     if len(text) <= max_length:
         return text
 
-    # The suffix alone does not fit, and shorten() rejects such a width.
-    if max_length < len("..."):
+    # textwrap.shorten rejects a width its placeholder does not fit in.
+    if max_length < 3:
         return "..."
 
-    # Imported late to keep the import footprint small.
     import textwrap
 
-    # Do not split hyphenated words.
     return textwrap.shorten(text, max_length, placeholder="...", break_on_hyphens=False)
 
 
 class _LazyFile:
-    """A lazy file works like a regular file but it does not fully open
-    the file but it does perform some basic checks early to see if the
-    filename parameter does make sense.  This is useful for safely opening
-    files for writing.
-
-    :meta private:
+    """Opens the file on first use. A file for reading is opened once at
+    creation as well, to report a missing or unreadable file early.
     """
 
     name: str
@@ -126,53 +102,40 @@ class _LazyFile:
         self.encoding = encoding
         self.errors = errors
         self.atomic = atomic
+        self._f = None
+        self.should_close = True
 
         if self.name == "-":
             self._f, self.should_close = open_stream(filename, mode, encoding, errors)
-        else:
-            if "r" in mode:
-                # Open and close the file in case we're opening it for
-                # reading so that we can catch at least some errors in
-                # some cases early.
-                open(filename, mode).close()
-            self._f = None
-            self.should_close = True
+        elif "r" in mode:
+            open(filename, mode).close()
 
     def __getattr__(self, name: str) -> t.Any:
         return getattr(self.open(), name)
 
     def __repr__(self) -> str:
-        if self._f is not None:
-            return repr(self._f)
-        return f"<unopened file '{format_filename(self.name)}' {self.mode}>"
+        if self._f is None:
+            return f"<unopened file '{format_filename(self.name)}' {self.mode}>"
+        return repr(self._f)
 
     def open(self) -> t.IO[t.Any]:
-        """Opens the file if it's not yet open.  This call might fail with
-        a :exc:`FileError`.  Not handling this error will produce an error
-        that Click shows.
-        """
-        if self._f is not None:
-            return self._f
-        try:
-            rv, self.should_close = open_stream(
-                self.name, self.mode, self.encoding, self.errors, atomic=self.atomic
-            )
-        except OSError as e:
-            from .exceptions import FileError
+        if self._f is None:
+            try:
+                self._f, self.should_close = open_stream(
+                    self.name, self.mode, self.encoding, self.errors, atomic=self.atomic
+                )
+            except OSError as e:
+                from .exceptions import FileError
 
-            raise FileError(self.name, hint=e.strerror) from e
-        self._f = rv
-        return rv
+                raise FileError(self.name, hint=e.strerror) from e
+
+        return self._f
 
     def close(self) -> None:
-        """Closes the underlying file, no matter what."""
         if self._f is not None:
             self._f.close()
 
     def close_intelligently(self) -> None:
-        """This function only closes the file if it was opened by the lazy
-        file wrapper.  For instance this will never close stdin.
-        """
         if self.should_close:
             self.close()
 
@@ -188,25 +151,10 @@ class _LazyFile:
         self.close_intelligently()
 
     def __iter__(self) -> cabc.Iterator[t.AnyStr]:
-        self.open()
-        return iter(self._f)  # type: ignore
+        return iter(self.open())
 
 
 class _KeepOpenFile:
-    """Proxy a file object but keep it open across a ``with`` block.
-
-    Wraps a borrowed file (such as ``sys.stdin`` or ``sys.stdout``) so that
-    leaving a ``with`` block does not close it, as used by :func:`open_file`
-    for the ``-`` filename. The caller stays responsible for the file: an
-    explicit :meth:`close` still passes through to the wrapped object.
-
-    Dunder methods are proxied explicitly: implicit special-method lookups
-    bypass :meth:`__getattr__`, because Python resolves them on the type rather
-    than the instance.
-
-    :meta private:
-    """
-
     _file: t.IO[t.Any]
 
     def __init__(self, file: t.IO[t.Any]) -> None:
@@ -240,111 +188,56 @@ def echo(
     err: bool = False,
     color: bool | None = None,
 ) -> None:
-    """Print a message and newline to stdout or a file. This should be
-    used instead of :func:`print` because it provides better support
-    for different data, files, and environments.
-
-    Compared to :func:`print`, this does the following:
-
-    -   Ensures that the output encoding is not misconfigured on Linux.
-    -   Supports Unicode in the Windows console.
-    -   Supports writing to binary outputs, and supports writing bytes
-        to text outputs.
-    -   Removes ANSI color and style codes if the output does not look
-        like an interactive terminal.
-    -   Always flushes the output.
-
-    :param message: The string or bytes to output. Other objects are
-        converted to strings.
-    :param file: The file to write to. Defaults to ``stdout``.
-    :param err: Write to ``stderr`` instead of ``stdout``.
-    :param nl: Print a newline after the message. Enabled by default.
-    :param color: Force showing or hiding colors and other styles. By
-        default Click will remove color if the output does not look like
-        an interactive terminal.
-
-    .. versionchanged:: 8.5.0
-        Colorama is no longer used for color on Windows.
-
-    .. versionchanged:: 6.0
-        Support Unicode output on the Windows console. Click does not
-        modify ``sys.stdout``, so ``sys.stdout.write()`` and ``print()``
-        will still not support Unicode.
-
-    .. versionchanged:: 4.0
-        Added the ``color`` parameter.
-
-    .. versionadded:: 3.0
-        Added the ``err`` parameter.
-
-    .. versionchanged:: 2.0
-        Support colors on Windows if colorama is installed.
-    """
     if file is None:
-        if err:
-            file = _default_text_stderr()
-        else:
-            file = _default_text_stdout()
+        file = _default_text_stderr() if err else _default_text_stdout()
 
-        # There are no standard streams attached to write to. For example,
-        # pythonw on Windows.
+        # No standard streams are attached, as with pythonw on Windows.
         if file is None:
             return
 
-    match message:
-        case str() | bytes() | bytearray():
-            out = message
-        case None:
-            out = ""
-        case _:
-            out = str(message)
+    out: str | bytes | bytearray
+    if message is None:
+        out = ""
+    elif isinstance(message, (str, bytes, bytearray)):
+        out = message
+    else:
+        out = str(message)
 
     if nl:
-        if isinstance(out, str):
-            out += "\n"
-        else:
-            out += b"\n"
+        out += "\n" if isinstance(out, str) else b"\n"
 
     if not out:
         file.flush()
         return
 
-    # If there is a message and the value looks like bytes, we manually
-    # need to find the binary stream and write the message in there.
-    # This is done separately so that most stream types will work as you
-    # would expect. Eg: you can write to StringIO for other cases.
-    if isinstance(out, (bytes, bytearray)):
+    if isinstance(out, str):
+        if should_strip_ansi(file, resolve_color_default(color)):
+            out = strip_ansi(out)
+    else:
+        # Bytes go to the binary stream below the file, where there is one.
         binary_file = _find_binary_writer(file)
+
         if binary_file is not None:
             file.flush()
             binary_file.write(out)
             binary_file.flush()
             return
 
-    # ANSI style code support. For no message or bytes, nothing happens.
-    # When outputting to a file instead of a terminal, strip codes.
-    elif should_strip_ansi(file, resolve_color_default(color)):
-        out = strip_ansi(out)
-
     file.write(out)  # type: ignore
     file.flush()
 
 
-def _get_binary_stream(name: t.Literal["stdin", "stdout", "stderr"]) -> t.BinaryIO:
-    """Returns a system stream for byte processing.
-
-    .. deprecated:: 8.5.0
-        Will be removed in Click 9.0.
-
-    :param name: the name of the stream to open.  Valid names are ``'stdin'``,
-                 ``'stdout'`` and ``'stderr'``
-
-    :meta private:
-    """
-    opener = binary_streams.get(name)
+def _std_stream_opener(
+    openers: cabc.Mapping[str, t.Callable[..., t.Any]], name: str
+) -> t.Callable[..., t.Any]:
+    opener = openers.get(name)
     if opener is None:
         raise TypeError(_("Unknown standard stream '{name}'").format(name=name))
-    return opener()
+    return opener
+
+
+def _get_binary_stream(name: t.Literal["stdin", "stdout", "stderr"]) -> t.BinaryIO:
+    return _std_stream_opener(binary_streams, name)()
 
 
 def _get_text_stream(
@@ -352,26 +245,7 @@ def _get_text_stream(
     encoding: str | None = None,
     errors: str | None = "strict",
 ) -> t.TextIO:
-    """Returns a system stream for text processing.
-
-    .. deprecated:: 8.5.0
-        Will be removed in Click 9.0.
-
-    This usually returns a wrapped stream around a binary stream returned from
-    :func:`get_binary_stream` but it also can take shortcuts for already
-    correctly configured streams.
-
-
-    :param name: the name of the stream to open.  Valid names are ``'stdin'``,
-                 ``'stdout'`` and ``'stderr'``
-    :param encoding: overrides the detected default encoding.
-    :param errors: overrides the default error mode.
-    :meta private:
-    """
-    opener = text_streams.get(name)
-    if opener is None:
-        raise TypeError(_("Unknown standard stream '{name}'").format(name=name))
-    return opener(encoding, errors)
+    return _std_stream_opener(text_streams, name)(encoding, errors)
 
 
 def open_file(
@@ -382,34 +256,6 @@ def open_file(
     lazy: bool = False,
     atomic: bool = False,
 ) -> t.IO[t.Any]:
-    """Open a file, with extra behavior to handle ``'-'`` to indicate
-    a standard stream, lazy open on write, and atomic write. Similar to
-    the behavior of the :class:`~click.File` param type.
-
-    If ``'-'`` is given to open ``stdout`` or ``stdin``, the stream is
-    wrapped so that using it in a context manager will not close it.
-    This makes it possible to use the function without accidentally
-    closing a standard stream:
-
-    .. code-block:: python
-
-        with open_file(filename) as f:
-            ...
-
-    :param filename: The name or Path of the file to open, or ``'-'`` for
-        ``stdin``/``stdout``.
-    :param mode: The mode in which to open the file.
-    :param encoding: The encoding to decode or encode a file opened in
-        text mode.
-    :param errors: The error handling mode.
-    :param lazy: Wait to open the file until it is accessed. For read
-        mode, the file is temporarily opened to raise access errors
-        early, then closed until it is read again.
-    :param atomic: Write to a temporary file and replace the given file
-        on close.
-
-    .. versionadded:: 3.0
-    """
     if lazy:
         return t.cast(
             "t.IO[t.Any]", _LazyFile(filename, mode, encoding, errors, atomic=atomic)
@@ -417,6 +263,7 @@ def open_file(
 
     f, should_close = open_stream(filename, mode, encoding, errors, atomic=atomic)
 
+    # A standard stream survives the ``with`` block it is used in.
     if not should_close:
         f = t.cast("t.IO[t.Any]", _KeepOpenFile(f))
 
@@ -427,87 +274,30 @@ def format_filename(
     filename: str | bytes | os.PathLike[str] | os.PathLike[bytes],
     shorten: bool = False,
 ) -> str:
-    """Format a filename as a string for display. Ensures the filename can be
-    displayed by replacing any invalid bytes or surrogate escapes in the name
-    with the replacement character ``�``.
+    name = os.path.basename(filename) if shorten else os.fspath(filename)
 
-    Invalid bytes or surrogate escapes will raise an error when written to a
-    stream with ``errors="strict"``. This will typically happen with ``stdout``
-    when the locale is something like ``en_GB.UTF-8``.
+    if isinstance(name, bytes):
+        return name.decode(sys.getfilesystemencoding(), "replace")
 
-    Many scenarios *are* safe to write surrogates though, due to PEP 538 and
-    PEP 540, including:
-
-    -   Writing to ``stderr``, which uses ``errors="backslashreplace"``.
-    -   The system has ``LANG=C.UTF-8``, ``C``, or ``POSIX``. Python opens
-        stdout and stderr with ``errors="surrogateescape"``.
-    -   None of ``LANG/LC_*`` are set. Python assumes ``LANG=C.UTF-8``.
-    -   Python is started in UTF-8 mode  with  ``PYTHONUTF8=1`` or ``-X utf8``.
-        Python opens stdout and stderr with ``errors="surrogateescape"``.
-
-    :param filename: formats a filename for UI display.  This will also convert
-                     the filename into unicode without failing.
-    :param shorten: this optionally shortens the filename to strip of the
-                    path that leads up to it.
-    """
-    if shorten:
-        filename = os.path.basename(filename)
-    else:
-        filename = os.fspath(filename)
-
-    if isinstance(filename, bytes):
-        filename = filename.decode(sys.getfilesystemencoding(), "replace")
-    else:
-        filename = filename.encode("utf-8", "surrogateescape").decode(
-            "utf-8", "replace"
-        )
-
-    return filename
+    # Surrogate escapes cannot be printed, show replacement characters.
+    return name.encode("utf-8", "surrogateescape").decode("utf-8", "replace")
 
 
 def get_app_dir(app_name: str, roaming: bool = True, force_posix: bool = False) -> str:
-    r"""Returns the config folder for the application.  The default behavior
-    is to return whatever is most appropriate for the operating system.
-
-    To give you an idea, for an app called ``"Foo Bar"``, something like
-    the following folders could be returned:
-
-    Mac OS X:
-      ``~/Library/Application Support/Foo Bar``
-    Mac OS X (POSIX):
-      ``~/.foo-bar``
-    Unix:
-      ``~/.config/foo-bar``
-    Unix (POSIX):
-      ``~/.foo-bar``
-    Windows (roaming):
-      ``C:\Users\<user>\AppData\Roaming\Foo Bar``
-    Windows (not roaming):
-      ``C:\Users\<user>\AppData\Local\Foo Bar``
-
-    .. versionadded:: 2.0
-
-    :param app_name: the application name.  This should be properly capitalized
-                     and can contain whitespace.
-    :param roaming: controls if the folder should be roaming or not on Windows.
-                    Has no effect otherwise.
-    :param force_posix: if this is set to `True` then on any POSIX system the
-                        folder will be stored in the home folder with a leading
-                        dot instead of the XDG config home or darwin's
-                        application support folder.
-    """
     if WIN:
-        key = "APPDATA" if roaming else "LOCALAPPDATA"
-        folder = os.environ.get(key)
+        folder = os.environ.get("APPDATA" if roaming else "LOCALAPPDATA")
         if folder is None:
             folder = os.path.expanduser("~")
         return os.path.join(folder, app_name)
+
     if force_posix:
         return os.path.join(os.path.expanduser(f"~/.{_posixify(app_name)}"))
+
     if sys.platform == "darwin":
         return os.path.join(
             os.path.expanduser("~/Library/Application Support"), app_name
         )
+
     return os.path.join(
         os.environ.get("XDG_CONFIG_HOME", os.path.expanduser("~/.config")),
         _posixify(app_name),
@@ -515,14 +305,8 @@ def get_app_dir(app_name: str, roaming: bool = True, force_posix: bool = False) 
 
 
 class _PacifyFlushWrapper:
-    """This wrapper is used to catch and suppress BrokenPipeErrors resulting
-    from ``.flush()`` being called on broken pipe during the shutdown/final-GC
-    of the Python interpreter. Notably ``.flush()`` is always called on
-    ``sys.stdout`` and ``sys.stderr``. So as to have minimal impact on any
-    other cleanup code, and the case where the underlying file is not a broken
-    pipe, all calls and attributes are proxied.
-
-    :meta private:
+    """Ignores a broken pipe when the wrapped stream is flushed, as happens
+    when the interpreter flushes the standard streams at shutdown.
     """
 
     wrapped: t.IO[t.Any]
@@ -546,52 +330,28 @@ class _PacifyFlushWrapper:
 def _detect_program_name(
     path: str | None = None, _main: ModuleType | None = None
 ) -> str:
-    """Determine the command used to run the program, for use in help
-    text. If a file or entry point was executed, the file name is
-    returned. If ``python -m`` was used to execute a module or package,
-    ``python -m name`` is returned.
-
-    This doesn't try to be too precise, the goal is to give a concise
-    name for help text. Files are only shown as their name without the
-    path. ``python`` is only shown for modules, and the full path to
-    ``sys.executable`` is not shown.
-
-    :param path: The Python file being executed. Python puts this in
-        ``sys.argv[0]``, which is used by default.
-    :param _main: The ``__main__`` module. This should only be passed
-        during internal testing.
-
-    .. versionadded:: 8.0
-        Based on command args detection in the Werkzeug reloader.
-
-    :meta private:
-    """
     if _main is None:
         _main = sys.modules["__main__"]
 
     if not path:
         path = sys.argv[0]
 
-    # The value of __package__ indicates how Python was called. It may
-    # not exist if a setuptools script is installed as an egg. It may be
-    # set incorrectly for entry points created with pip on Windows.
-    # It is set to "" inside a Shiv or PEX zipapp.
-    if getattr(_main, "__package__", None) in {None, ""} or (
+    # __package__ is None or "" when a file was executed ("python app.py",
+    # an entry point, a zipapp) and names the package for "python -m".
+    package = getattr(_main, "__package__", None)
+
+    if package in {None, ""} or (
         os.name == "nt"
         and _main.__package__ == ""
         and not os.path.exists(path)
         and os.path.exists(f"{path}.exe")
     ):
-        # Executed a file, like "python app.py".
         return os.path.basename(path)
 
-    # Executed a module, like "python -m example".
-    # Rewritten by Python from "-m script" to "/path/to/script.py".
-    # Need to look at main module to determine how it was executed.
-    py_module = t.cast(str, _main.__package__)
+    py_module = t.cast(str, package)
     name = os.path.splitext(os.path.basename(path))[0]
 
-    # A submodule like "example.cli".
+    # A submodule like "example.cli", not the package's __main__.
     if name != "__main__":
         py_module = f"{py_module}.{name}"
 
@@ -605,27 +365,6 @@ def _expand_args(
     env: bool = True,
     glob_recursive: bool = True,
 ) -> list[str]:
-    """Simulate Unix shell expansion with Python functions.
-
-    See :func:`glob.glob`, :func:`os.path.expanduser`, and
-    :func:`os.path.expandvars`.
-
-    This is intended for use on Windows, where the shell does not do any
-    expansion. It may not exactly match what a Unix shell would do.
-
-    :param args: List of command line arguments to expand.
-    :param user: Expand user home directory.
-    :param env: Expand environment variables.
-    :param glob_recursive: ``**`` matches directories recursively.
-
-    .. versionchanged:: 8.1
-        Invalid glob patterns are treated as empty expansions rather
-        than raising an error.
-
-    .. versionadded:: 8.0
-
-    :meta private:
-    """
     from glob import glob
 
     out = []
@@ -642,10 +381,7 @@ def _expand_args(
         except re.error:
             matches = []
 
-        if not matches:
-            out.append(arg)
-        else:
-            out.extend(matches)
+        out.extend(matches or [arg])
 
     return out
 

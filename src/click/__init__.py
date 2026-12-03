@@ -1,10 +1,3 @@
-"""
-Click is a simple Python module inspired by the stdlib optparse to make
-writing command line scripts fun. Unlike other modules, it's based
-around a simple API that does not come with too much magic and is
-composable.
-"""
-
 from __future__ import annotations
 
 from .core import Argument as Argument
@@ -72,42 +65,22 @@ from .utils import format_filename as format_filename
 from .utils import get_app_dir as get_app_dir
 from .utils import open_file as open_file
 
+# Deprecated attribute: (module, name there, rest of the warning).
+_DEPRECATED = {
+    "BaseCommand": ("core", "_BaseCommand", "9.0. Use 'Command' instead."),
+    "MultiCommand": ("core", "_MultiCommand", "9.0. Use 'Group' instead."),
+    "OptionParser": (
+        "parser",
+        "_OptionParser",
+        "9.0. The old parser is available in 'optparse'.",
+    ),
+    "get_binary_stream": ("utils", "_get_binary_stream", "9.0."),
+    "get_text_stream": ("utils", "_get_text_stream", "9.0."),
+}
+
 
 def __getattr__(name: str) -> object:
     import warnings
-
-    if name == "BaseCommand":
-        from .core import _BaseCommand
-
-        warnings.warn(
-            "'BaseCommand' is deprecated and will be removed in Click 9.0. Use"
-            " 'Command' instead.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        return _BaseCommand
-
-    if name == "MultiCommand":
-        from .core import _MultiCommand
-
-        warnings.warn(
-            "'MultiCommand' is deprecated and will be removed in Click 9.0. Use"
-            " 'Group' instead.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        return _MultiCommand
-
-    if name == "OptionParser":
-        from .parser import _OptionParser
-
-        warnings.warn(
-            "'OptionParser' is deprecated and will be removed in Click 9.0. The"
-            " old parser is available in 'optparse'.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        return _OptionParser
 
     if name == "__version__":
         import importlib.metadata
@@ -121,24 +94,15 @@ def __getattr__(name: str) -> object:
         )
         return importlib.metadata.version("click")
 
-    if name == "get_binary_stream":
-        from .utils import _get_binary_stream
+    if name in _DEPRECATED:
+        import importlib
 
+        module, attr, advice = _DEPRECATED[name]
         warnings.warn(
-            "'get_binary_stream' is deprecated and will be removed in Click 9.0.",
+            f"'{name}' is deprecated and will be removed in Click {advice}",
             DeprecationWarning,
             stacklevel=2,
         )
-        return _get_binary_stream
-
-    if name == "get_text_stream":
-        from .utils import _get_text_stream
-
-        warnings.warn(
-            "'get_text_stream' is deprecated and will be removed in Click 9.0.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        return _get_text_stream
+        return getattr(importlib.import_module(f".{module}", __name__), attr)
 
     raise AttributeError(name)

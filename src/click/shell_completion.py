@@ -23,19 +23,10 @@ def shell_complete(
     complete_var: str,
     instruction: str,
 ) -> t.Literal[0, 1]:
-    """Perform shell completion for the given CLI program.
-
-    :param cli: Command being called.
-    :param ctx_args: Extra arguments to pass to
-        ``cli.make_context``.
-    :param prog_name: Name of the executable in the shell.
-    :param complete_var: Name of the environment variable that holds
-        the completion instruction.
-    :param instruction: Value of ``complete_var`` with the completion
-        instruction and shell, in the form ``instruction_shell``.
-    :return: Status code to exit with.
-    """
-    shell, _, instruction = instruction.partition("_")
+    """Carries out ``instruction`` (``<shell>_source`` or
+    ``<shell>_complete``, the value of ``complete_var``) and returns the
+    exit status."""
+    shell, _, action = instruction.partition("_")
     comp_cls = get_completion_class(shell)
 
     if comp_cls is None:
@@ -43,44 +34,29 @@ def shell_complete(
 
     comp = comp_cls(cli, ctx_args, prog_name, complete_var)
 
-    # Write bytes, otherwise Windows text stdout translates LF to CRLF and breaks.
-    if instruction == "source":
+    # Bytes, because a Windows text stdout would turn LF into CRLF.
+    if action == "source":
         echo(comp.source().encode(), nl=False)
-        return 0
-
-    if instruction == "complete":
+    elif action == "complete":
         echo(comp.complete().encode())
-        return 0
+    else:
+        return 1
 
-    return 1
+    return 0
 
 
 if t.TYPE_CHECKING:
     from typing_extensions import TypeVar
 
-    # `Any` is used as default for backwards compatibility (instead of e.g. `str`)
     _ValueT_co = TypeVar("_ValueT_co", covariant=True, default=t.Any)
 else:
     _ValueT_co = t.TypeVar("_ValueT_co", covariant=True)
 
 
 class CompletionItem(t.Generic[_ValueT_co]):
-    """Represents a completion value and metadata about the value. The
-    default metadata is ``type`` to indicate special shell handling,
-    and ``help`` if a shell supports showing a help string next to the
-    value.
-
-    Arbitrary parameters can be passed when creating the object, and
-    accessed using ``item.attr``. If an attribute wasn't passed,
-    accessing it returns ``None``.
-
-    :param value: The completion suggestion.
-    :param type: Tells the shell script to provide special completion
-        support for the type. Click uses ``"dir"`` and ``"file"``.
-    :param help: String shown next to the value if supported.
-    :param kwargs: Arbitrary metadata. The built-in implementations
-        don't use this, but custom type completions paired with custom
-        shell support could use it.
+    """A suggestion. ``type`` is ``"plain"``, or ``"dir"`` or ``"file"`` to
+    have the shell complete paths. Further keyword arguments are readable as
+    attributes; one that was not given reads as ``None``.
     """
 
     __slots__ = ("value", "type", "help", "_info")
@@ -101,7 +77,7 @@ class CompletionItem(t.Generic[_ValueT_co]):
         return self._info.get(name)
 
 
-# Only Bash >= 4.4 has the nosort option.
+# The nosort option needs Bash 4.4.
 _SOURCE_BASH = """\
 %(complete_func)s() {
     local IFS=$'\\n'
@@ -134,11 +110,8 @@ _SOURCE_BASH = """\
 %(complete_func)s_setup;
 """
 
-# See ZshComplete.format_completion below before changing this script.
-#
-# (TL;DR: _describe is picky about the format, but this Zsh script snippet is already
-# widely deployed. So freeze this script, and use clever-ish handling of colons in
-# ZshComplete.format_completion.)
+# Frozen: copies of this script are installed widely, so its handling of
+# colons is worked around in ZshComplete.format_completion instead.
 _SOURCE_ZSH = """\
 #compdef %(prog_name)s
 
@@ -205,11 +178,8 @@ complete --no-files --command %(prog_name)s --arguments \
 "(%(complete_func)s)";
 """
 
-# Compatible with Windows PowerShell 5.1+ and PowerShell (pwsh) 7+.
-# Uses Register-ArgumentCompleter -Native, which receives the command AST
-# as parsed by PowerShell. The command text is forwarded verbatim through
-# COMP_WORDS so the Python side can reuse the same shlex-based splitting
-# used by the bash/zsh completers.
+# For Windows PowerShell 5.1+ and pwsh 7+. The command line is handed over
+# whole in COMP_WORDS and split on the Python side, as for bash and zsh.
 _SOURCE_POWERSHELL = """\
 Register-ArgumentCompleter -Native -CommandName %(prog_name)s -ScriptBlock {
     param($wordToComplete, $commandAst, $cursorPosition)
@@ -275,33 +245,15 @@ class _SourceVarsDict(t.TypedDict):
 
 
 class ShellComplete:
-    """Base class for providing shell completion support. A subclass for
-    a given shell will override attributes and methods to implement the
-    completion instructions (``source`` and ``complete``).
-
-    :param cli: Command being called.
-    :param prog_name: Name of the executable in the shell.
-    :param complete_var: Name of the environment variable that holds
-        the completion instruction.
-
-    .. versionadded:: 8.0
+    """Base for one shell's support. A subclass sets ``name`` and
+    ``source_template`` and implements ``get_completion_args`` and
+    ``format_completion``.
     """
 
+    # The shell's name in instructions, and for add_completion_class.
     name: t.ClassVar[str]
-    """Name to register the shell as with :func:`add_completion_class`.
-    This is used in completion instructions (``{name}_source`` and
-    ``{name}_complete``).
-    """
-
+    # %-formatted with source_vars().
     source_template: t.ClassVar[str]
-    """Completion script template formatted by :meth:`source`. This must
-    be provided by subclasses.
-    """
-
-    cli: Command
-    ctx_args: cabc.MutableMapping[str, t.Any]
-    prog_name: str
-    complete_var: str
 
     def __init__(
         self,
@@ -317,18 +269,11 @@ class ShellComplete:
 
     @property
     def func_name(self) -> str:
-        """The name of the shell function defined by the completion
-        script.
-        """
+        """Name of the shell function that the script defines."""
         safe_name = re.sub(r"\W*", "", self.prog_name.replace("-", "_"), flags=re.ASCII)
         return f"_{safe_name}_completion"
 
     def source_vars(self) -> _SourceVarsDict:
-        """Vars for formatting :attr:`source_template`.
-
-        By default this provides ``complete_func``, ``complete_var``,
-        and ``prog_name``.
-        """
         return {
             "complete_func": self.func_name,
             "complete_var": self.complete_var,
@@ -336,58 +281,44 @@ class ShellComplete:
         }
 
     def source(self) -> str:
-        """Produce the shell script that defines the completion
-        function. By default this ``%``-style formats
-        :attr:`source_template` with the dict returned by
-        :meth:`source_vars`.
-        """
         return self.source_template % self.source_vars()
 
     def get_completion_args(self) -> tuple[list[str], str]:
-        """Use the env vars defined by the shell script to return a
-        tuple of ``args, incomplete``. This must be implemented by
-        subclasses.
-        """
+        """The complete args and the incomplete word, from the environment
+        variables that the shell's script sets."""
         raise NotImplementedError
 
     def get_completions(
         self, args: list[str], incomplete: str
     ) -> list[CompletionItem[str]]:
-        """Determine the context and last complete command or parameter
-        from the complete args. Call that object's ``shell_complete``
-        method to get the completions for the incomplete value.
-
-        :param args: List of complete args before the incomplete value.
-        :param incomplete: Value being completed. May be empty.
-        """
         ctx = _resolve_context(self.cli, self.ctx_args, self.prog_name, args)
         obj, incomplete = _resolve_incomplete(ctx, args, incomplete)
         return obj.shell_complete(ctx, incomplete)
 
     def format_completion(self, item: CompletionItem[str]) -> str:
-        """Format a completion item into the form recognized by the
-        shell script. This must be implemented by subclasses.
-
-        :param item: Completion item to format.
-        """
+        """One item in the form that the shell's script reads."""
         raise NotImplementedError
 
     def complete(self) -> str:
-        """Produce the completion data to send back to the shell.
+        items = self.get_completions(*self.get_completion_args())
+        return "\n".join(map(self.format_completion, items))
 
-        By default this calls :meth:`get_completion_args`, gets the
-        completions, then calls :meth:`format_completion` for each
-        completion.
-        """
-        args, incomplete = self.get_completion_args()
-        completions = self.get_completions(args, incomplete)
-        out = [self.format_completion(item) for item in completions]
-        return "\n".join(out)
+
+def _words_before_cursor() -> tuple[list[str], str]:
+    """For the shells that send the command line in COMP_WORDS and the index
+    of the word under the cursor in COMP_CWORD."""
+    cwords = split_arg_string(os.environ["COMP_WORDS"])
+    cword = int(os.environ["COMP_CWORD"])
+
+    try:
+        incomplete = cwords[cword]
+    except IndexError:
+        incomplete = ""
+
+    return cwords[1:cword], incomplete
 
 
 class BashComplete(ShellComplete):
-    """Shell completion for Bash."""
-
     name: t.ClassVar[str] = "bash"
     source_template: t.ClassVar[str] = _SOURCE_BASH
 
@@ -397,153 +328,92 @@ class BashComplete(ShellComplete):
         import subprocess
 
         bash_exe = shutil.which("bash")
+        match = None
 
-        if bash_exe is None:
-            match = None
-        else:
+        if bash_exe is not None:
             output = subprocess.run(
                 [bash_exe, "--norc", "-c", 'echo "${BASH_VERSION}"'],
                 stdout=subprocess.PIPE,
             )
             match = re.search(r"^(\d+)\.(\d+)\.\d+", output.stdout.decode())
 
-        if match is not None:
-            major, minor = match.groups()
-
-            if major < "4" or major == "4" and minor < "4":
-                echo(
-                    _(
-                        "Shell completion is not supported for Bash"
-                        " versions older than 4.4."
-                    ),
-                    err=True,
-                )
-        else:
-            echo(
-                _("Couldn't detect Bash version, shell completion is not supported."),
-                err=True,
+        if match is None:
+            message = _(
+                "Couldn't detect Bash version, shell completion is not supported."
             )
+        elif match.groups() < ("4", "4"):
+            message = _(
+                "Shell completion is not supported for Bash versions older than 4.4."
+            )
+        else:
+            return
+
+        echo(message, err=True)
 
     def source(self) -> str:
         self._check_version()
         return super().source()
 
     def get_completion_args(self) -> tuple[list[str], str]:
-        cwords = split_arg_string(os.environ["COMP_WORDS"])
-        cword = int(os.environ["COMP_CWORD"])
-        args = cwords[1:cword]
-
-        try:
-            incomplete = cwords[cword]
-        except IndexError:
-            incomplete = ""
-
-        return args, incomplete
+        return _words_before_cursor()
 
     def format_completion(self, item: CompletionItem[t.Any]) -> str:
         return f"{item.type},{item.value}"
 
 
 class ZshComplete(ShellComplete):
-    """Shell completion for Zsh."""
-
     name: t.ClassVar[str] = "zsh"
     source_template: t.ClassVar[str] = _SOURCE_ZSH
 
     def get_completion_args(self) -> tuple[list[str], str]:
-        cwords = split_arg_string(os.environ["COMP_WORDS"])
-        cword = int(os.environ["COMP_CWORD"])
-        args = cwords[1:cword]
-
-        try:
-            incomplete = cwords[cword]
-        except IndexError:
-            incomplete = ""
-
-        return args, incomplete
+        return _words_before_cursor()
 
     def format_completion(self, item: CompletionItem[str]) -> str:
-        help_ = item.help or "_"
-        # The zsh completion script uses `_describe` on items with help texts (which
-        # splits the item help from the item value at the first unescaped colon) and
-        # `compadd` on items without help text (which uses the item value as-is and does
-        # not support colon escaping). So escape colons in the item value if and only if
-        # the item help is not the sentinel "_" value, as used by the completion script.
-        #
-        # (The zsh completion script is potentially widely deployed, and thus harder to
-        # fix than this method.)
-        value = item.value.replace(":", r"\:") if help_ != "_" else item.value
-        return f"{item.type}\n{value}\n{help_}"
+        if not item.help:
+            return f"{item.type}\n{item.value}\n_"
+
+        # The script passes items with a help text to _describe, which reads
+        # the value up to the first unescaped colon.
+        value = item.value.replace(":", r"\:") if item.help != "_" else item.value
+        return f"{item.type}\n{value}\n{item.help}"
 
 
 class FishComplete(ShellComplete):
-    """Shell completion for Fish."""
-
     name: t.ClassVar[str] = "fish"
     source_template: t.ClassVar[str] = _SOURCE_FISH
 
     def get_completion_args(self) -> tuple[list[str], str]:
-        cwords = split_arg_string(os.environ["COMP_WORDS"])
+        args = split_arg_string(os.environ["COMP_WORDS"])[1:]
         incomplete = os.environ["COMP_CWORD"]
+
         if incomplete:
             incomplete = split_arg_string(incomplete)[0]
-        args = cwords[1:]
 
-        # Fish stores the partial word in both COMP_WORDS and
-        # COMP_CWORD, remove it from complete args.
+        # Fish puts the partial word at the end of COMP_WORDS as well.
         if incomplete and args and args[-1] == incomplete:
             args.pop()
 
         return args, incomplete
 
     def format_completion(self, item: CompletionItem[str]) -> str:
-        """
-        .. versionchanged:: 8.4.2
-            Escape newlines and replace tabs with spaces in the help text to
-            fix completion errors with multi-line help strings.
-        """
-        # According to https://fishshell.com/docs/current/cmds/complete.html
-        # Command substitutions found in ARGUMENTS should return a newline-
-        # separated list of arguments, and each argument may optionally have a tab
-        # character followed by the argument description.
-        if item.help:
-            help_ = item.help.replace("\n", "\\n").replace("\t", " ")
-            return f"{item.type},{item.value}\t{help_}"
+        if not item.help:
+            return f"{item.type},{item.value}"
 
-        return f"{item.type},{item.value}"
+        # Fish reads one item per line, the description after a tab.
+        help_ = item.help.replace("\n", "\\n").replace("\t", " ")
+        return f"{item.type},{item.value}\t{help_}"
 
 
 class PowerShellComplete(ShellComplete):
-    """Shell completion for PowerShell (Windows PowerShell 5.1+ and pwsh 7+).
-
-    .. versionadded:: 8.5.0
-    """
-
     name: t.ClassVar[str] = "powershell"
     source_template: t.ClassVar[str] = _SOURCE_POWERSHELL
 
     def get_completion_args(self) -> tuple[list[str], str]:
-        cwords = split_arg_string(os.environ["COMP_WORDS"])
-        cword = int(os.environ["COMP_CWORD"])
-        args = cwords[1:cword]
-
-        try:
-            incomplete = cwords[cword]
-        except IndexError:
-            incomplete = ""
-
-        return args, incomplete
+        return _words_before_cursor()
 
     def format_completion(self, item: CompletionItem[str]) -> str:
-        # PowerShell parses the response by splitting on newlines and
-        # consuming three lines per completion (type, value, help).
-        # Multi-line help text would break that framing, so collapse
-        # newlines and carriage returns to spaces. The literal "_"
-        # sentinel matches what ZshComplete uses for "no help text".
-        if item.help:
-            help_ = item.help.replace("\r", " ").replace("\n", " ")
-        else:
-            help_ = "_"
+        # The script reads three lines per item, so the help must be one line.
+        help_ = (item.help or "_").replace("\r", " ").replace("\n", " ")
         return f"{item.type}\n{item.value}\n{help_}"
 
 
@@ -560,59 +430,17 @@ _ShellCompleteT = t.TypeVar("_ShellCompleteT", bound="ShellComplete")
 def add_completion_class(
     cls: type[_ShellCompleteT], name: str | None = None
 ) -> type[_ShellCompleteT]:
-    """Register a :class:`ShellComplete` subclass under the given name.
-    The name will be provided by the completion instruction environment
-    variable during completion.
-
-    :param cls: The completion class that will handle completion for the
-        shell.
-    :param name: Name to register the class under. Defaults to the
-        class's ``name`` attribute.
-    """
-    if name is None:
-        name = cls.name
-
-    _available_shells[name] = cls
-
+    _available_shells[cls.name if name is None else name] = cls
     return cls
 
 
-@t.overload
-def get_completion_class(shell: t.Literal["bash"]) -> type[BashComplete]: ...
-@t.overload
-def get_completion_class(shell: t.Literal["fish"]) -> type[FishComplete]: ...
-@t.overload
-def get_completion_class(shell: t.Literal["zsh"]) -> type[ZshComplete]: ...
-@t.overload
-def get_completion_class(shell: str) -> type[ShellComplete] | None: ...
 def get_completion_class(shell: str) -> type[ShellComplete] | None:
-    """Look up a registered :class:`ShellComplete` subclass by the name
-    provided by the completion instruction environment variable. If the
-    name isn't registered, returns ``None``.
-
-    :param shell: Name the class is registered under.
-    """
     return _available_shells.get(shell)
 
 
 def split_arg_string(string: str) -> list[str]:
-    """Split an argument string as with :func:`shlex.split`, but don't
-    fail if the string is incomplete. Ignores a missing closing quote or
-    incomplete escape sequence and uses the partial token as-is.
-
-    .. code-block:: python
-
-        split_arg_string("example 'my file")
-        ["example", "my file"]
-
-        split_arg_string("example my\\")
-        ["example", "my"]
-
-    :param string: String to split.
-
-    .. versionchanged:: 8.2
-        Moved to ``shell_completion`` from ``parser``.
-    """
+    """``shlex.split`` that keeps the partial last token of a string that
+    ends inside a quote or after a backslash."""
     import shlex
 
     lex = shlex.shlex(string, posix=True)
@@ -623,69 +451,14 @@ def split_arg_string(string: str) -> list[str]:
     try:
         out.extend(lex)
     except ValueError:
-        # Raised when end-of-string is reached in an invalid state. Use
-        # the partial token as-is. The quote or escape character is in
-        # lex.state, not lex.token.
+        # The unfinished token; its quote or escape character is not in it.
         out.append(lex.token)
 
     return out
 
 
-def _is_incomplete_argument(ctx: Context, param: Parameter) -> bool:
-    """Determine if the given parameter is an argument that can still
-    accept values.
-
-    :param ctx: Invocation context for the command represented by the
-        parsed complete args.
-    :param param: Argument object being checked.
-    """
-    if not isinstance(param, Argument):
-        return False
-
-    value = ctx.params.get(param.name)
-    return (
-        param.nargs == -1
-        or ctx.get_parameter_source(param.name) is not ParameterSource.COMMANDLINE
-        or (
-            param.nargs > 1
-            and isinstance(value, (tuple, list))
-            and len(value) < param.nargs
-        )
-    )
-
-
 def _start_of_option(ctx: Context, value: str) -> bool:
-    """Check if the value looks like the start of an option."""
-    if not value:
-        return False
-
-    c = value[0]
-    return c in ctx._opt_prefixes
-
-
-def _is_incomplete_option(ctx: Context, args: list[str], param: Parameter) -> bool:
-    """Determine if the given parameter is an option that needs a value.
-
-    :param args: List of complete args before the incomplete value.
-    :param param: Option object being checked.
-    """
-    if not isinstance(param, Option):
-        return False
-
-    if param.is_flag or param.count:
-        return False
-
-    last_option = None
-
-    for index, arg in enumerate(reversed(args)):
-        if index + 1 > param.nargs:
-            break
-
-        if _start_of_option(ctx, arg):
-            last_option = arg
-            break
-
-    return last_option is not None and last_option in param.opts
+    return bool(value) and value[0] in ctx._opt_prefixes
 
 
 def _resolve_context(
@@ -694,57 +467,47 @@ def _resolve_context(
     prog_name: str,
     args: list[str],
 ) -> Context:
-    """Produce the context hierarchy starting with the command and
-    traversing the complete arguments. This only follows the commands,
-    it doesn't trigger input prompts or callbacks.
-
-    :param cli: Command being called.
-    :param prog_name: Name of the executable in the shell.
-    :param args: List of complete args before the incomplete value.
-    """
+    """The context of the innermost command that the complete ``args`` reach,
+    parsed resiliently: no prompts and no callbacks."""
     ctx_args["resilient_parsing"] = True
+
+    def descend(parent: Context, args: list[str], **extra: t.Any) -> Context | None:
+        name, cmd, rest = parent.command.resolve_command(parent, args)
+
+        if cmd is None:
+            return None
+
+        with cmd.make_context(
+            name, rest, parent=parent, resilient_parsing=True, **extra
+        ) as sub_ctx:
+            return sub_ctx
+
     with cli.make_context(prog_name, args.copy(), **ctx_args) as ctx:
         args = ctx._protected_args + ctx.args
 
-        while args:
-            command = ctx.command
+        while args and isinstance(ctx.command, Group):
+            if not ctx.command.chain:
+                sub_ctx = descend(ctx, args)
 
-            if isinstance(command, Group):
-                if not command.chain:
-                    name, cmd, args = command.resolve_command(ctx, args)
+                if sub_ctx is None:
+                    return ctx
+            else:
+                sub_ctx = ctx
 
-                    if cmd is None:
+                # Chained commands are siblings: each parses what the one
+                # before it left over.
+                while args:
+                    sub_ctx = descend(
+                        ctx, args, allow_extra_args=True, allow_interspersed_args=False
+                    )
+
+                    if sub_ctx is None:
                         return ctx
 
-                    with cmd.make_context(
-                        name, args, parent=ctx, resilient_parsing=True
-                    ) as sub_ctx:
-                        ctx = sub_ctx
-                        args = ctx._protected_args + ctx.args
-                else:
-                    sub_ctx = ctx
+                    args = sub_ctx.args
 
-                    while args:
-                        name, cmd, args = command.resolve_command(ctx, args)
-
-                        if cmd is None:
-                            return ctx
-
-                        with cmd.make_context(
-                            name,
-                            args,
-                            parent=ctx,
-                            allow_extra_args=True,
-                            allow_interspersed_args=False,
-                            resilient_parsing=True,
-                        ) as sub_sub_ctx:
-                            sub_ctx = sub_sub_ctx
-                            args = sub_ctx.args
-
-                    ctx = sub_ctx
-                    args = [*sub_ctx._protected_args, *sub_ctx.args]
-            else:
-                break
+            ctx = sub_ctx
+            args = [*ctx._protected_args, *ctx.args]
 
     return ctx
 
@@ -752,45 +515,47 @@ def _resolve_context(
 def _resolve_incomplete(
     ctx: Context, args: list[str], incomplete: str
 ) -> tuple[Command | Parameter, str]:
-    """Find the Click object that will handle the completion of the
-    incomplete value. Return the object and the incomplete value.
-
-    :param ctx: Invocation context for the command represented by
-        the parsed complete args.
-    :param args: List of complete args before the incomplete value.
-    :param incomplete: Value being completed. May be empty.
-    """
-    # Different shells treat an "=" between a long option name and
-    # value differently. Might keep the value joined, return the "="
-    # as a separate item, or return the split name and value. Always
-    # split and discard the "=" to make completion easier.
+    """The command or parameter whose ``shell_complete`` handles the
+    incomplete word, and that word without an option name it was joined to."""
+    # Shells differ in how they pass "--name=value": as one word, with "="
+    # as a word of its own, or already split. Make it name and value.
     if incomplete == "=":
         incomplete = ""
     elif "=" in incomplete and _start_of_option(ctx, incomplete):
         name, _, incomplete = incomplete.partition("=")
         args.append(name)
 
-    # The "--" marker tells Click to stop treating values as options
-    # even if they start with the option character. If it hasn't been
-    # given and the incomplete arg looks like an option, the current
-    # command will provide option name completions.
+    # After "--" nothing is an option name any more.
     if "--" not in args and _start_of_option(ctx, incomplete):
         return ctx.command, incomplete
 
     params = ctx.command.get_params(ctx)
 
-    # If the last complete arg is an option name with an incomplete
-    # value, the option will provide value completions.
     for param in params:
-        if _is_incomplete_option(ctx, args, param):
+        if not isinstance(param, Option) or param.is_flag or param.count:
+            continue
+
+        # An option that still takes values: the nearest option name among
+        # the last nargs words is one of its own.
+        recent = args[::-1][: max(param.nargs, 0)]
+        last_option = next((a for a in recent if _start_of_option(ctx, a)), None)
+
+        if last_option in param.opts:
             return param, incomplete
 
-    # It's not an option name or value. The first argument without a
-    # parsed value will provide value completions.
     for param in params:
-        if _is_incomplete_argument(ctx, param):
+        if not isinstance(param, Argument):
+            continue
+
+        value = ctx.params.get(param.name)
+
+        if (
+            param.nargs == -1
+            or ctx.get_parameter_source(param.name) is not ParameterSource.COMMANDLINE
+            or param.nargs > 1
+            and isinstance(value, (tuple, list))
+            and len(value) < param.nargs
+        ):
             return param, incomplete
 
-    # There were no unparsed arguments, the command may be a group that
-    # will provide command name completions.
     return ctx.command, incomplete

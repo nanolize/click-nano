@@ -12,6 +12,10 @@ def cli():
     """
 
 
+def coordinates(f):
+    return click.argument("x", type=float)(click.argument("y", type=float)(f))
+
+
 @cli.group()
 def ship():
     """Manages ships."""
@@ -26,8 +30,7 @@ def ship_new(name):
 
 @ship.command("move")
 @click.argument("ship")
-@click.argument("x", type=float)
-@click.argument("y", type=float)
+@coordinates
 @click.option("--speed", metavar="KN", default=10, help="Speed in knots.")
 def ship_move(ship, x, y, speed):
     """Moves SHIP to the new location X,Y."""
@@ -36,8 +39,7 @@ def ship_move(ship, x, y, speed):
 
 @ship.command("shoot")
 @click.argument("ship")
-@click.argument("x", type=float)
-@click.argument("y", type=float)
+@coordinates
 def ship_shoot(ship, x, y):
     """Makes SHIP fire to X,Y."""
     click.echo(f"Ship {ship} fires to {x},{y}")
@@ -49,8 +51,7 @@ def mine():
 
 
 @mine.command("set")
-@click.argument("x", type=float)
-@click.argument("y", type=float)
+@coordinates
 @click.option(
     "ty",
     "--moored",
@@ -65,8 +66,7 @@ def mine_set(x, y, ty):
 
 
 @mine.command("remove")
-@click.argument("x", type=float)
-@click.argument("y", type=float)
+@coordinates
 def mine_remove(x, y):
     """Removes a mine at a specific coordinate."""
     click.echo(f"Removed mine at {x},{y}")

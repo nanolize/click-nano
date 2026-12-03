@@ -16,9 +16,8 @@ def ls(dir):
 
 
 def get_env_vars(ctx, param, incomplete):
-    # Returning a list of values is a shortcut to returning a list of
-    # CompletionItem(value).
-    return [k for k in os.environ if incomplete in k]
+    # Plain strings are short for CompletionItem(value).
+    return [name for name in os.environ if incomplete in name]
 
 
 @cli.command(help="A command to print environment variables")
@@ -33,18 +32,16 @@ def group():
     pass
 
 
+USERS = {"bob": "butcher", "alice": "baker", "jerry": "candlestick maker"}
+
+
 def list_users(ctx, param, incomplete):
-    # You can generate completions with help strings by returning a list
-    # of CompletionItem. You can match on whatever you want, including
-    # the help.
-    items = [("bob", "butcher"), ("alice", "baker"), ("jerry", "candlestick maker")]
-    out = []
-
-    for value, help in items:
-        if incomplete in value or incomplete in help:
-            out.append(CompletionItem(value, help=help))
-
-    return out
+    # Items can carry a help text, and may be matched on it as well.
+    return [
+        CompletionItem(name, help=trade)
+        for name, trade in USERS.items()
+        if incomplete in name or incomplete in trade
+    ]
 
 
 @group.command(help="Choose a user")

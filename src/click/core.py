@@ -9,7 +9,6 @@ import sys
 import typing as t
 from abc import ABC
 from abc import abstractmethod
-from collections import abc
 from collections import Counter
 from contextlib import AbstractContextManager
 from contextlib import contextmanager
@@ -17,8 +16,6 @@ from contextlib import ExitStack
 from functools import update_wrapper
 from gettext import gettext as _
 from gettext import ngettext
-from itertools import repeat
-from types import FrameType
 from types import TracebackType
 
 from . import types
@@ -54,116 +51,108 @@ if t.TYPE_CHECKING:
 F = t.TypeVar("F", bound="t.Callable[..., t.Any]")
 V = t.TypeVar("V")
 
-# Reserved storage name of the automatic help option. No user parameter is
-# expected to claim it.
+# The name the automatic help option stores under, kept clear of the names
+# users give their parameters.
 _HELP_OPTION_STORAGE_NAME = "_click_default_help"
 
 
 def _complete_visible_commands(
     ctx: Context, incomplete: str
 ) -> cabc.Iterator[tuple[str, Command]]:
-    """List all the subcommands of a group that start with the
-    incomplete value and aren't hidden.
+    group = t.cast(Group, ctx.command)
 
-    :param ctx: Invocation context for the group.
-    :param incomplete: Value being completed. May be empty.
-    """
-    multi = t.cast(Group, ctx.command)
+    for name in group.list_commands(ctx):
+        if not name.startswith(incomplete):
+            continue
 
-    for name in multi.list_commands(ctx):
-        if name.startswith(incomplete):
-            command = multi.get_command(ctx, name)
+        command = group.get_command(ctx, name)
 
-            if command is not None and not command.hidden:
-                yield name, command
+        if command is not None and not command.hidden:
+            yield name, command
 
 
 def _check_nested_chain(
     base_command: Group, cmd_name: str, cmd: Command, register: bool = False
 ) -> None:
-    if not base_command.chain or not isinstance(cmd, Group):
+    if not (base_command.chain and isinstance(cmd, Group)):
         return
 
     if register:
-        message = (
+        raise RuntimeError(
             f"It is not possible to add the group {cmd_name!r} to another"
             f" group {base_command.name!r} that is in chain mode."
         )
-    else:
-        message = (
-            f"Found the group {cmd_name!r} as subcommand to another group "
-            f" {base_command.name!r} that is in chain mode. This is not supported."
-        )
 
-    raise RuntimeError(message)
+    raise RuntimeError(
+        f"Found the group {cmd_name!r} as subcommand to another group "
+        f" {base_command.name!r} that is in chain mode. This is not supported."
+    )
 
 
 def _echo_aborted() -> None:
-    """Write the final abort message to standard error."""
     echo(_("Aborted!"), file=sys.stderr)
 
 
+def _echo_deprecation(message: str) -> None:
+    echo(style(message, fg="red"), err=True)
+
+
 def _outside_click_stacklevel(skip: cabc.Container[str] = ()) -> int:
-    """Depth of the first stack frame outside Click.
-
-    :param skip: Other module names to walk past. ``abc`` is one: it sits
-        between ``__init_subclass__`` and the ``class`` statement that the
-        warning must point at.
-
-    .. versionadded:: 8.6.0
+    """The ``stacklevel`` with which a warning raised by the caller points
+    at the first frame outside of click and of the modules in ``skip``.
     """
-    frame: FrameType | None = sys._getframe(1)
     level = 1
+    frame = sys._getframe(1)
 
     while frame is not None:
         module = frame.f_globals.get("__name__", "")
 
-        if module != "click" and not module.startswith("click.") and module not in skip:
-            return level
+        if not (module == "click" or module.startswith("click.") or module in skip):
+            break
 
-        frame = frame.f_back
         level += 1
+        frame = frame.f_back
 
     return level
 
 
 def _format_deprecated_label(deprecated: bool | str) -> str:
-    """Return the parenthesized deprecation label shown in help text."""
     label = _("deprecated").upper()
-    if isinstance(deprecated, str):
-        return f"({label}: {deprecated})"
-    return f"({label})"
+    reason = f": {deprecated}" if isinstance(deprecated, str) else ""
+    return f"({label}{reason})"
 
 
 def _format_deprecated_suffix(deprecated: bool | str) -> str:
-    """Return the trailing reason for a ``DeprecationWarning`` message,
-    prefixed with a space, or an empty string when no reason was given.
-    """
-    if isinstance(deprecated, str):
-        return f" {deprecated}"
-    return ""
+    return f" {deprecated}" if isinstance(deprecated, str) else ""
+
+
+def _append_deprecated_label(text: str | None, deprecated: bool | str) -> str:
+    label = _format_deprecated_label(deprecated)
+    return f"{text} {label}" if text else label
 
 
 def batch(iterable: cabc.Iterable[V], batch_size: int) -> list[tuple[V, ...]]:
-    return list(zip(*repeat(iter(iterable), batch_size), strict=False))
+    # An incomplete last batch is dropped.
+    source = iter(iterable)
+    return list(zip(*[source] * batch_size))
 
 
 @contextmanager
 def augment_usage_errors(
     ctx: Context, param: Parameter | None = None
 ) -> cabc.Generator[None]:
-    """Context manager that attaches extra information to exceptions."""
+    """Attaches the context, and the parameter, to usage errors that pass
+    through and lack them.
+    """
     try:
         yield
-    except BadParameter as e:
-        if e.ctx is None:
-            e.ctx = ctx
-        if param is not None and e.param is None:
-            e.param = param
-        raise
     except UsageError as e:
         if e.ctx is None:
             e.ctx = ctx
+
+        if isinstance(e, BadParameter) and param is not None and e.param is None:
+            e.param = param
+
         raise
 
 
@@ -171,170 +160,29 @@ def iter_params_for_processing(
     invocation_order: cabc.Sequence[Parameter],
     declaration_order: cabc.Sequence[Parameter],
 ) -> list[Parameter]:
-    """Returns all declared parameters in the order they should be processed.
-
-    The declared parameters are re-shuffled depending on the order in which
-    they were invoked, as well as the eagerness of each parameters.
-
-    The invocation order takes precedence over the declaration order. I.e. the
-    order in which the user provided them to the CLI is respected.
-
-    This behavior and its effect on callback evaluation is detailed at:
-    https://click.palletsprojects.com/en/stable/advanced/#callback-evaluation-order
+    """Eager parameters first, and within both groups the parameters in the
+    order they were given, followed by those not given, as declared.
     """
 
-    def sort_key(item: Parameter) -> tuple[bool, float]:
+    def order(param: Parameter) -> tuple[bool, float]:
         try:
-            idx: float = invocation_order.index(item)
+            return not param.is_eager, invocation_order.index(param)
         except ValueError:
-            idx = float("inf")
+            return not param.is_eager, float("inf")
 
-        return not item.is_eager, idx
-
-    return sorted(declaration_order, key=sort_key)
+    return sorted(declaration_order, key=order)
 
 
 class ParameterSource(enum.IntEnum):
-    """This is an :class:`~enum.IntEnum` that indicates the source of a
-    parameter's value.
-
-    Use :meth:`click.Context.get_parameter_source` to get the
-    source for a parameter by name.
-
-    Members are ordered from most explicit to least explicit source.
-    This allows comparison to check if a value was explicitly provided:
-
-    .. code-block:: python
-
-        source = ctx.get_parameter_source("port")
-        if source < click.ParameterSource.DEFAULT_MAP:
-            ...  # value was explicitly set
-
-    .. versionchanged:: 8.3.3
-        Use :class:`~enum.IntEnum` and reorder members from most to
-        least explicit. Supports comparison operators.
-
-    .. versionchanged:: 8.0
-        Use :class:`~enum.Enum` and drop the ``validate`` method.
-
-    .. versionchanged:: 8.0
-        Added the ``PROMPT`` value.
-    """
-
+    # Ordered from the most to the least explicit source.
     PROMPT = enum.auto()
-    """Used a prompt to confirm a default or provide a value."""
     COMMANDLINE = enum.auto()
-    """The value was provided by the command line args."""
     ENVIRONMENT = enum.auto()
-    """The value was provided with an environment variable."""
     DEFAULT_MAP = enum.auto()
-    """Used a default provided by :attr:`Context.default_map`."""
     DEFAULT = enum.auto()
-    """Used the default specified by the parameter."""
 
 
 class Context:
-    """The context is a special internal object that holds state relevant
-    for the script execution at every single level.  It's normally invisible
-    to commands unless they opt-in to getting access to it.
-
-    The context is useful as it can pass internal objects around and can
-    control special execution features such as reading data from
-    environment variables.
-
-    A context can be used as context manager in which case it will call
-    :meth:`close` on teardown.
-
-    :param command: the command class for this context.
-    :param parent: the parent context.
-    :param info_name: the info name for this invocation.  Generally this
-                      is the most descriptive name for the script or
-                      command.  For the toplevel script it is usually
-                      the name of the script, for commands below that it's
-                      the name of the script.
-    :param obj: an arbitrary object of user data.
-    :param auto_envvar_prefix: the prefix to use for automatic environment
-                               variables.  If this is `None` then reading
-                               from environment variables is disabled.  This
-                               does not affect manually set environment
-                               variables which are always read.
-    :param default_map: a dictionary (like object) with default values
-                        for parameters.
-    :param terminal_width: the width of the terminal.  The default is
-                           inherit from parent context.  If no context
-                           defines the terminal width then auto
-                           detection will be applied.
-    :param max_content_width: the maximum width for content rendered by
-                              Click (this currently only affects help
-                              pages).  This defaults to 80 characters if
-                              not overridden.  In other words: even if the
-                              terminal is larger than that, Click will not
-                              format things wider than 80 characters by
-                              default.  In addition to that, formatters might
-                              add some safety mapping on the right.
-    :param resilient_parsing: if this flag is enabled then Click will
-                              parse without any interactivity or callback
-                              invocation.  Default values will also be
-                              ignored.  This is useful for implementing
-                              things such as completion support.
-    :param allow_extra_args: if this is set to `True` then extra arguments
-                             at the end will not raise an error and will be
-                             kept on the context.  The default is to inherit
-                             from the command.
-    :param allow_interspersed_args: if this is set to `False` then options
-                                    and arguments cannot be mixed.  The
-                                    default is to inherit from the command.
-    :param ignore_unknown_options: instructs click to ignore options it does
-                                   not know and keeps them for later
-                                   processing.
-    :param help_option_names: optionally a list of strings that define how
-                              the default help parameter is named.  The
-                              default is ``['--help']``.
-    :param token_normalize_func: an optional function that is used to
-                                 normalize tokens (options, choices,
-                                 etc.).  This for instance can be used to
-                                 implement case insensitive behavior.
-    :param color: controls if the terminal supports ANSI colors or not.  The
-                  default is autodetection.  This is only needed if ANSI
-                  codes are used in texts that Click prints which is by
-                  default not the case.  This for instance would affect
-                  help output.
-    :param show_default: Show the default value for commands. If this
-        value is not set, it defaults to the value from the parent
-        context. ``Command.show_default`` overrides this default for the
-        specific command.
-
-    .. versionchanged:: 8.2
-        The ``protected_args`` attribute is deprecated and will be removed in
-        Click 9.0. ``args`` will contain remaining unparsed tokens.
-
-    .. versionchanged:: 8.1
-        The ``show_default`` parameter is overridden by
-        ``Command.show_default``, instead of the other way around.
-
-    .. versionchanged:: 8.0
-        The ``show_default`` parameter defaults to the value from the
-        parent context.
-
-    .. versionchanged:: 7.1
-       Added the ``show_default`` parameter.
-
-    .. versionchanged:: 4.0
-        Added the ``color``, ``ignore_unknown_options``, and
-        ``max_content_width`` parameters.
-
-    .. versionchanged:: 3.0
-        Added the ``allow_extra_args`` and ``allow_interspersed_args``
-        parameters.
-
-    .. versionchanged:: 2.0
-        Added the ``resilient_parsing``, ``help_option_names``, and
-        ``token_normalize_func`` parameters.
-    """
-
-    #: The formatter class to create with :meth:`make_formatter`.
-    #:
-    #: .. versionadded:: 8.0
     formatter_class: type[HelpFormatter] = HelpFormatter
 
     parent: Context | None
@@ -384,33 +232,25 @@ class Context:
         color: bool | None = None,
         show_default: bool | None = None,
     ) -> None:
-        #: the parent context or `None` if none exists.
+        def inherit(value: t.Any, attr: str, source: t.Any = parent) -> t.Any:
+            if value is None and source is not None:
+                return getattr(source, attr)
+            return value
+
         self.parent = parent
-        #: the :class:`Command` for this context.
         self.command = command
-        #: the descriptive information name
         self.info_name = info_name
-        #: Map of parameter names to their parsed values. Parameters
-        #: with ``expose_value=False`` are not stored.
+        # Values by parameter name, without the parameters that do not
+        # expose their value.
         self.params = {}
-        #: the leftover arguments.
+        # The arguments parsing left over.
         self.args = []
-        #: protected arguments.  These are arguments that are prepended
-        #: to `args` when certain parsing scenarios are encountered but
-        #: must be never propagated to another arguments.  This is used
-        #: to implement nested parsing.
+        # A group's arguments that name and belong to its subcommands.
         self._protected_args = []
-        #: the collected prefixes of the command's options.
         self._opt_prefixes = set(parent._opt_prefixes) if parent else set()
-
-        if obj is None and parent is not None:
-            obj = parent.obj
-
-        #: the user object stored.
-        self.obj = obj
+        self.obj = inherit(obj, "obj")
         self._meta = getattr(parent, "meta", {})
 
-        #: A dictionary (-like object) with defaults for parameters.
         if (
             default_map is None
             and info_name is not None
@@ -420,123 +260,51 @@ class Context:
             default_map = parent.default_map.get(info_name)
 
         self.default_map = default_map
-
-        #: This flag indicates if a subcommand is going to be executed. A
-        #: group callback can use this information to figure out if it's
-        #: being executed directly or because the execution flow passes
-        #: onwards to a subcommand. By default it's None, but it can be
-        #: the name of the subcommand to execute.
-        #:
-        #: If chaining is enabled this will be set to ``'*'`` in case
-        #: any commands are executed.  It is however not possible to
-        #: figure out which ones.  If you require this knowledge you
-        #: should use a :func:`result_callback`.
+        # The name of the subcommand a group is about to run, "*" for the
+        # subcommands of a chained group, None for none.
         self.invoked_subcommand = None
-
-        if terminal_width is None and parent is not None:
-            terminal_width = parent.terminal_width
-
-        #: The width of the terminal (None is autodetection).
-        self.terminal_width = terminal_width
-
-        if max_content_width is None and parent is not None:
-            max_content_width = parent.max_content_width
-
-        #: The maximum width of formatted content (None implies a sensible
-        #: default which is 80 for most things).
-        self.max_content_width = max_content_width
-
-        if allow_extra_args is None:
-            allow_extra_args = command.allow_extra_args
-
-        #: Indicates if the context allows extra args or if it should
-        #: fail on parsing.
-        #:
-        #: .. versionadded:: 3.0
-        self.allow_extra_args = allow_extra_args
-
-        if allow_interspersed_args is None:
-            allow_interspersed_args = command.allow_interspersed_args
-
-        #: Indicates if the context allows mixing of arguments and
-        #: options or not.
-        #:
-        #: .. versionadded:: 3.0
-        self.allow_interspersed_args = allow_interspersed_args
-
-        if ignore_unknown_options is None:
-            ignore_unknown_options = command.ignore_unknown_options
-
-        #: Instructs click to ignore options that a command does not
-        #: understand and will store it on the context for later
-        #: processing.  This is primarily useful for situations where you
-        #: want to call into external programs.  Generally this pattern is
-        #: strongly discouraged because it's not possibly to losslessly
-        #: forward all arguments.
-        #:
-        #: .. versionadded:: 4.0
-        self.ignore_unknown_options = ignore_unknown_options
+        self.terminal_width = inherit(terminal_width, "terminal_width")
+        self.max_content_width = inherit(max_content_width, "max_content_width")
+        self.allow_extra_args = inherit(allow_extra_args, "allow_extra_args", command)
+        self.allow_interspersed_args = inherit(
+            allow_interspersed_args, "allow_interspersed_args", command
+        )
+        self.ignore_unknown_options = inherit(
+            ignore_unknown_options, "ignore_unknown_options", command
+        )
 
         if help_option_names is None:
-            if parent is not None:
-                help_option_names = parent.help_option_names
-            else:
-                help_option_names = ["--help"]
+            help_option_names = (
+                ["--help"] if parent is None else parent.help_option_names
+            )
 
-        #: The names for the help options.
         self.help_option_names = help_option_names
-
-        if token_normalize_func is None and parent is not None:
-            token_normalize_func = parent.token_normalize_func
-
-        #: An optional normalization function for tokens.  This is
-        #: options, choices, commands etc.
-        self.token_normalize_func = token_normalize_func
-
-        #: Indicates if resilient parsing is enabled.  In that case Click
-        #: will do its best to not cause any failures and default values
-        #: will be ignored. Useful for completion.
+        self.token_normalize_func = inherit(
+            token_normalize_func, "token_normalize_func"
+        )
         self.resilient_parsing = resilient_parsing
 
-        # If there is no envvar prefix yet, but the parent has one and
-        # the command on this level has a name, we can expand the envvar
-        # prefix automatically.
-        if auto_envvar_prefix is None:
-            if (
-                parent is not None
-                and parent.auto_envvar_prefix is not None
-                and self.info_name is not None
-            ):
-                auto_envvar_prefix = (
-                    f"{parent.auto_envvar_prefix}_{self.info_name.upper()}"
-                )
-        else:
+        if auto_envvar_prefix is not None:
             auto_envvar_prefix = auto_envvar_prefix.upper()
+        elif (
+            parent is not None
+            and parent.auto_envvar_prefix is not None
+            and info_name is not None
+        ):
+            # A subcommand extends its parent's prefix by its own name.
+            auto_envvar_prefix = f"{parent.auto_envvar_prefix}_{info_name.upper()}"
 
         if auto_envvar_prefix is not None:
             auto_envvar_prefix = auto_envvar_prefix.replace("-", "_")
 
         self.auto_envvar_prefix = auto_envvar_prefix
-
-        if color is None and parent is not None:
-            color = parent.color
-
-        #: Controls if styling output is wanted or not.
-        self.color = color
-
-        if show_default is None and parent is not None:
-            show_default = parent.show_default
-
-        #: Show option default values when formatting help text.
-        self.show_default = show_default
-
+        self.color = inherit(color, "color")
+        self.show_default = inherit(show_default, "show_default")
         self._close_callbacks = []
         self._depth = 0
         self._parameter_source = {}
-        # Tracks whether the option that currently owns each parameter slot in
-        # :attr:`params` had its ``default`` set explicitly by the user. Used to
-        # tie-break feature-switch groups where multiple options share a parameter name
-        # and both fall back to their default value.
+        # Per name in params: whether the parameter that wrote the value
+        # was given its default explicitly.
         self._param_default_explicit = {}
         self._exit_stack = ExitStack()
 
@@ -553,17 +321,6 @@ class Context:
         return self._protected_args
 
     def to_info_dict(self) -> dict[str, t.Any]:
-        """Gather information that could be useful for a tool generating
-        user-facing documentation. This traverses the entire CLI
-        structure.
-
-        .. code-block:: python
-
-            with Context(cli) as ctx:
-                info = ctx.to_info_dict()
-
-        .. versionadded:: 8.0
-        """
         return {
             "command": self.command.to_info_dict(self),
             "info_name": self.info_name,
@@ -585,139 +342,43 @@ class Context:
         tb: TracebackType | None,
     ) -> bool | None:
         self._depth -= 1
-        exit_result: bool | None = None
-        if self._depth == 0:
-            exit_result = self._close_with_exception_info(exc_type, exc_value, tb)
-        pop_context()
+        suppress = None
 
-        return exit_result
+        # Only leaving the outermost ``with`` block closes the context.
+        if self._depth == 0:
+            suppress = self._close_with_exception_info(exc_type, exc_value, tb)
+
+        pop_context()
+        return suppress
 
     @contextmanager
     def scope(self, cleanup: bool = True) -> cabc.Generator[Context]:
-        """This helper method can be used with the context object to promote
-        it to the current thread local (see :func:`get_current_context`).
-        The default behavior of this is to invoke the cleanup functions which
-        can be disabled by setting `cleanup` to `False`.  The cleanup
-        functions are typically used for things such as closing file handles.
+        # An extra level of depth keeps the context from closing on exit.
+        keep_open = 0 if cleanup else 1
+        self._depth += keep_open
 
-        If the cleanup is intended the context object can also be directly
-        used as a context manager.
-
-        Example usage::
-
-            with ctx.scope():
-                assert get_current_context() is ctx
-
-        This is equivalent::
-
-            with ctx:
-                assert get_current_context() is ctx
-
-        .. versionadded:: 5.0
-
-        :param cleanup: controls if the cleanup functions should be run or
-                        not.  The default is to run these functions.  In
-                        some situations the context only wants to be
-                        temporarily pushed in which case this can be disabled.
-                        Nested pushes automatically defer the cleanup.
-        """
-        if not cleanup:
-            self._depth += 1
         try:
             with self as rv:
                 yield rv
         finally:
-            if not cleanup:
-                self._depth -= 1
+            self._depth -= keep_open
 
     @property
     def meta(self) -> dict[str, t.Any]:
-        """This is a dictionary which is shared with all the contexts
-        that are nested.  It exists so that click utilities can store some
-        state here if they need to.  It is however the responsibility of
-        that code to manage this dictionary well.
-
-        The keys are supposed to be unique dotted strings.  For instance
-        module paths are a good choice for it.  What is stored in there is
-        irrelevant for the operation of click.  However what is important is
-        that code that places data here adheres to the general semantics of
-        the system.
-
-        Example usage::
-
-            LANG_KEY = f'{__name__}.lang'
-
-            def set_language(value):
-                ctx = get_current_context()
-                ctx.meta[LANG_KEY] = value
-
-            def get_language():
-                return get_current_context().meta.get(LANG_KEY, 'en_US')
-
-        .. versionadded:: 5.0
-        """
         return self._meta
 
     def make_formatter(self) -> HelpFormatter:
-        """Creates the :class:`~click.HelpFormatter` for the help and
-        usage output.
-
-        To quickly customize the formatter class used without overriding
-        this method, set the :attr:`formatter_class` attribute.
-
-        .. versionchanged:: 8.0
-            Added the :attr:`formatter_class` attribute.
-        """
         return self.formatter_class(
             width=self.terminal_width, max_width=self.max_content_width
         )
 
     def with_resource(self, context_manager: AbstractContextManager[V]) -> V:
-        """Register a resource as if it were used in a ``with``
-        statement. The resource will be cleaned up when the context is
-        popped.
-
-        Uses :meth:`contextlib.ExitStack.enter_context`. It calls the
-        resource's ``__enter__()`` method and returns the result. When
-        the context is popped, it closes the stack, which calls the
-        resource's ``__exit__()`` method.
-
-        To register a cleanup function for something that isn't a
-        context manager, use :meth:`call_on_close`. Or use something
-        from :mod:`contextlib` to turn it into a context manager first.
-
-        .. code-block:: python
-
-            @click.group()
-            @click.option("--name")
-            @click.pass_context
-            def cli(ctx):
-                ctx.obj = ctx.with_resource(connect_db(name))
-
-        :param context_manager: The context manager to enter.
-        :return: Whatever ``context_manager.__enter__()`` returns.
-
-        .. versionadded:: 8.0
-        """
         return self._exit_stack.enter_context(context_manager)
 
     def call_on_close(self, f: t.Callable[..., t.Any]) -> t.Callable[..., t.Any]:
-        """Register a function to be called when the context tears down.
-
-        This can be used to close resources opened during the script
-        execution. Resources that support Python's context manager
-        protocol which would be used in a ``with`` statement should be
-        registered with :meth:`with_resource` instead.
-
-        :param f: The function to execute on teardown.
-        """
         return self._exit_stack.callback(f)
 
     def close(self) -> None:
-        """Invoke all close callbacks registered with
-        :meth:`call_on_close`, and exit all context managers entered
-        with :meth:`with_resource`.
-        """
         self._close_with_exception_info(None, None, None)
 
     def _close_with_exception_info(
@@ -726,77 +387,61 @@ class Context:
         exc_value: BaseException | None,
         tb: TracebackType | None,
     ) -> bool | None:
-        """Unwind the exit stack by calling its :meth:`__exit__` providing the exception
-        information to allow for exception handling by the various resources registered
-        using :meth;`with_resource`
-
-        :return: Whatever ``exit_stack.__exit__()`` returns.
-        """
-        exit_result = self._exit_stack.__exit__(exc_type, exc_value, tb)
-        # In case the context is reused, create a new exit stack.
+        suppress = self._exit_stack.__exit__(exc_type, exc_value, tb)
+        # A context that is used again starts with a fresh stack.
         self._exit_stack = ExitStack()
-
-        return exit_result
+        return suppress
 
     @property
     def command_path(self) -> str:
-        """The computed command path.  This is used for the ``usage``
-        information on the help page.  It's automatically created by
-        combining the info names of the chain of contexts to the root.
-        """
-        rv = ""
-        if self.info_name is not None:
-            rv = self.info_name
-        if self.parent is not None:
-            parent_command_path = [self.parent.command_path]
+        path = self.info_name or ""
+        parent = self.parent
 
-            if isinstance(self.parent.command, Command):
-                for param in self.parent.command.get_params(self):
-                    parent_command_path.extend(param.get_usage_pieces(self))
+        if parent is not None:
+            pieces = [parent.command_path]
 
-            rv = f"{' '.join(parent_command_path)} {rv}"
-        return rv.lstrip()
+            if isinstance(parent.command, Command):
+                for param in parent.command.get_params(self):
+                    pieces.extend(param.get_usage_pieces(self))
+
+            path = f"{' '.join(pieces)} {path}"
+
+        return path.lstrip()
 
     def find_root(self) -> Context:
-        """Finds the outermost context."""
-        node = self
-        while node.parent is not None:
-            node = node.parent
-        return node
+        ctx = self
+
+        while ctx.parent is not None:
+            ctx = ctx.parent
+
+        return ctx
 
     def find_object(self, object_type: type[V]) -> V | None:
-        """Finds the closest object of a given type."""
-        node: Context | None = self
+        ctx: Context | None = self
 
-        while node is not None:
-            if isinstance(node.obj, object_type):
-                return node.obj
+        while ctx is not None:
+            if isinstance(ctx.obj, object_type):
+                return ctx.obj
 
-            node = node.parent
+            ctx = ctx.parent
 
         return None
 
     def ensure_object(self, object_type: type[V]) -> V:
-        """Like :meth:`find_object` but sets the innermost object to a
-        new instance of `object_type` if it does not exist.
-        """
-        rv = self.find_object(object_type)
-        if rv is None:
-            self.obj = rv = object_type()
-        return rv
+        found = self.find_object(object_type)
+
+        if found is None:
+            self.obj = found = object_type()
+
+        return found
 
     def _default_map_has(self, name: str | None) -> bool:
-        """Check if :attr:`default_map` contains a real value for ``name``.
-
-        Returns ``False`` when the key is absent, the map is ``None``,
-        ``name`` is ``None``, or the stored value is the internal
-        :data:`UNSET` sentinel.
-        """
+        defaults = self.default_map
         return (
             name is not None
-            and self.default_map is not None
-            and name in self.default_map
-            and self.default_map[name] is not UNSET
+            and defaults is not None
+            and name in defaults
+            and defaults[name] is not UNSET
         )
 
     @t.overload
@@ -810,67 +455,29 @@ class Context:
     ) -> t.Any | t.Callable[[], t.Any] | None: ...
 
     def lookup_default(self, name: str, call: bool = True) -> t.Any | None:
-        """Get the default for a parameter from :attr:`default_map`.
-
-        :param name: Name of the parameter.
-        :param call: If the default is a callable, call it. Disable to
-            return the callable instead.
-
-        .. versionchanged:: 8.0
-            Added the ``call`` parameter.
-        """
         if not self._default_map_has(name):
             return None
 
-        # Assert to make the type checker happy.
-        assert self.default_map is not None
-        value = self.default_map[name]
-
-        if call and callable(value):
-            return value()
-
-        return value
+        value = t.cast("cabc.MutableMapping[str, t.Any]", self.default_map)[name]
+        return value() if call and callable(value) else value
 
     def fail(self, message: str) -> t.NoReturn:
-        """Aborts the execution of the program with a specific error
-        message.
-
-        :param message: the error message to fail with.
-        """
         raise UsageError(message, self)
 
     def abort(self) -> t.NoReturn:
-        """Aborts the script."""
         raise Abort()
 
     def exit(self, code: int = 0) -> t.NoReturn:
-        """Exits the application with a given exit code.
-
-        .. versionchanged:: 8.2
-            Callbacks and context managers registered with :meth:`call_on_close`
-            and :meth:`with_resource` are closed before exiting.
-        """
         self.close()
         raise Exit(code)
 
     def get_usage(self) -> str:
-        """Helper method to get formatted usage string for the current
-        context and command.
-        """
         return self.command.get_usage(self)
 
     def get_help(self) -> str:
-        """Helper method to get formatted help page for the current
-        context and command.
-        """
         return self.command.get_help(self)
 
     def _make_sub_context(self, command: Command) -> Context:
-        """Create a new context of the same type as this context, but
-        for a new command.
-
-        :meta private:
-        """
         return type(self)(command, info_name=command.name, parent=self)
 
     @t.overload
@@ -884,162 +491,55 @@ class Context:
     def invoke(
         self, callback: Command | t.Callable[..., V], /, *args: t.Any, **kwargs: t.Any
     ) -> t.Any | V:
-        """Invokes a command callback in exactly the way it expects.  There
-        are two ways to invoke this method:
+        ctx = self
 
-        1.  the first argument can be a callback and all other arguments and
-            keyword arguments are forwarded directly to the function.
-        2.  the first argument is a click command object.  In that case all
-            arguments are forwarded as well but proper click parameters
-            (options and click arguments) must be keyword arguments and Click
-            will fill in defaults.
-
-        .. versionchanged:: 8.0
-            All ``kwargs`` are tracked in :attr:`params` so they will be
-            passed if :meth:`forward` is called at multiple levels.
-
-        .. versionchanged:: 3.2
-            A new context is created, and missing arguments use default values.
-        """
         if isinstance(callback, Command):
-            other_cmd = callback
+            command = callback
 
-            if other_cmd.callback is None:
+            if command.callback is None:
                 raise TypeError(
                     "The given command does not have a callback that can be invoked."
                 )
-            else:
-                callback = t.cast("t.Callable[..., V]", other_cmd.callback)
 
-            ctx = self._make_sub_context(other_cmd)
+            callback = t.cast("t.Callable[..., V]", command.callback)
+            ctx = self._make_sub_context(command)
 
-            for param in other_cmd.params:
-                if param.name not in kwargs and param.expose_value:
-                    default_value = param.get_default(ctx)
-                    # We explicitly hide the :attr:`UNSET` value to the user, as we
-                    # choose to make it an implementation detail. And because ``invoke``
-                    # has been designed as part of Click public API, we return ``None``
-                    # instead.
-                    if default_value is UNSET:
-                        default_value = None
-                    kwargs[param.name] = param.type_cast_value(ctx, default_value)
+            # The parameters the caller left out get their defaults.
+            for param in command.params:
+                if param.expose_value and param.name not in kwargs:
+                    default = param.get_default(ctx)
+                    kwargs[param.name] = param.type_cast_value(
+                        ctx, None if default is UNSET else default
+                    )
 
-            # Track all kwargs as params, so that forward() will pass
-            # them on in subsequent calls.
+            # forward() passes these on to the next command.
             ctx.params.update(kwargs)
-        else:
-            ctx = self
 
         with augment_usage_errors(self), ctx:
             return callback(*args, **kwargs)
 
     def forward(self, cmd: Command, /, *args: t.Any, **kwargs: t.Any) -> t.Any:
-        """Similar to :meth:`invoke` but fills in default keyword
-        arguments from the current context if the other command expects
-        it.  This cannot invoke callbacks directly, only other commands.
-
-        .. versionchanged:: 8.0
-            All ``kwargs`` are tracked in :attr:`params` so they will be
-            passed if ``forward`` is called at multiple levels.
-        """
-        # Can only forward to other commands, not direct callbacks.
         if not isinstance(cmd, Command):
             raise TypeError("Callback is not a command.")
 
-        for param in self.params:
-            if param not in kwargs:
-                kwargs[param] = self.params[param]
+        for name, value in self.params.items():
+            kwargs.setdefault(name, value)
 
         return self.invoke(cmd, *args, **kwargs)
 
     def set_parameter_source(self, name: str, source: ParameterSource) -> None:
-        """Set the source of a parameter. This indicates the location
-        from which the value of the parameter was obtained.
-
-        :param name: The name of the parameter.
-        :param source: A member of :class:`~click.core.ParameterSource`.
-        """
         self._parameter_source[name] = source
 
     def get_parameter_source(self, name: str) -> ParameterSource | None:
-        """Get the source of a parameter. This indicates the location
-        from which the value of the parameter was obtained.
-
-        This can be useful for determining when a user specified a value
-        on the command line that is the same as the default value. It
-        will be :attr:`~click.core.ParameterSource.DEFAULT` only if the
-        value was actually taken from the default.
-
-        :param name: The name of the parameter.
-        :rtype: ParameterSource
-
-        .. versionchanged:: 8.0
-            Returns ``None`` if the parameter was not provided from any
-            source.
-        """
         return self._parameter_source.get(name)
 
 
 class Command:
-    """Commands are the basic building block of command line interfaces in
-    Click.  A basic command handles command line parsing and might dispatch
-    more parsing to commands nested below it.
-
-    :param name: the name of the command to use unless a group overrides it.
-    :param context_settings: an optional dictionary with defaults that are
-                             passed to the context object.
-    :param callback: the callback to invoke.  This is optional.
-    :param params: the parameters to register with this command.  This can
-                   be either :class:`Option` or :class:`Argument` objects.
-    :param help: the help string to use for this command.
-    :param epilog: like the help string but it's printed at the end of the
-                   help page after everything else.
-    :param short_help: the short help to use for this command.  This is
-                       shown on the command listing of the parent command.
-    :param add_help_option: by default each command registers a ``--help``
-                            option.  This can be disabled by this parameter.
-    :param no_args_is_help: this controls what happens if no arguments are
-                            provided.  This option is disabled by default.
-                            If enabled this will add ``--help`` as argument
-                            if no arguments are passed
-    :param hidden: hide this command from help outputs.
-    :param deprecated: If ``True`` or non-empty string, issues a message
-                        indicating that the command is deprecated and highlights
-                        its deprecation in --help. The message can be customized
-                        by using a string as the value.
-
-    .. versionchanged:: 8.2
-        This is the base class for all commands, not ``BaseCommand``.
-        ``deprecated`` can be set to a string as well to customize the
-        deprecation message.
-
-    .. versionchanged:: 8.1
-        ``help``, ``epilog``, and ``short_help`` are stored unprocessed,
-        all formatting is done when outputting help text, not at init,
-        and is done even if not using the ``@command`` decorator.
-
-    .. versionchanged:: 8.0
-        Added a ``repr`` showing the command name.
-
-    .. versionchanged:: 7.1
-        Added the ``no_args_is_help`` parameter.
-
-    .. versionchanged:: 2.0
-        Added the ``context_settings`` parameter.
-    """
-
-    #: The context class to create with :meth:`make_context`.
-    #:
-    #: .. versionadded:: 8.0
     context_class: type[Context] = Context
 
-    #: the default for the :attr:`Context.allow_extra_args` flag.
+    # Defaults of the context settings of the same names.
     allow_extra_args = False
-
-    #: the default for the :attr:`Context.allow_interspersed_args` flag.
     allow_interspersed_args = True
-
-    #: the default for the :attr:`Context.ignore_unknown_options` flag.
     ignore_unknown_options = False
 
     name: str | None
@@ -1071,24 +571,9 @@ class Command:
         hidden: bool = False,
         deprecated: bool | str = False,
     ) -> None:
-        #: the name the command thinks it has.  Upon registering a command
-        #: on a :class:`Group` the group will default the command name
-        #: with this information.  You should instead use the
-        #: :class:`Context`\'s :attr:`~Context.info_name` attribute.
         self.name = name
-
-        if context_settings is None:
-            context_settings = {}
-
-        #: an optional dictionary with defaults passed to the context.
-        self.context_settings = context_settings
-
-        #: the callback to execute when the command fires.  This might be
-        #: `None` in which case nothing happens.
+        self.context_settings = {} if context_settings is None else context_settings
         self.callback = callback
-        #: the list of parameters for this command in the order they
-        #: should show up in the help page and execute.  Eager parameters
-        #: will automatically be handled before non eager ones.
         self.params = params or []
         self.help = help
         self.epilog = epilog
@@ -1112,13 +597,9 @@ class Command:
         }
 
     def __repr__(self) -> str:
-        return f"<{self.__class__.__name__} {self.name}>"
+        return f"<{type(self).__name__} {self.name}>"
 
     def get_usage(self, ctx: Context) -> str:
-        """Formats the usage line into a string and returns it.
-
-        Calls :meth:`format_usage` internally.
-        """
         formatter = ctx.make_formatter()
         self.format_usage(ctx, formatter)
         return formatter.getvalue().rstrip("\n")
@@ -1133,140 +614,94 @@ class Command:
         if __debug__:
             import warnings
 
-            opts = [opt for param in params for opt in param.opts]
-            opts_counter = Counter(opts)
-            duplicate_opts = (opt for opt, count in opts_counter.items() if count > 1)
+            spellings = Counter(opt for param in params for opt in param.opts)
 
-            for duplicate_opt in duplicate_opts:
-                warnings.warn(
-                    (
-                        f"The parameter {duplicate_opt} is used more than once. "
-                        "Remove its duplicate as parameters should be unique."
-                    ),
-                    stacklevel=3,
-                )
+            for opt, count in spellings.items():
+                if count > 1:
+                    warnings.warn(
+                        f"The parameter {opt} is used more than once. "
+                        "Remove its duplicate as parameters should be unique.",
+                        stacklevel=3,
+                    )
 
-            # Options may deliberately share a storage name to compete for
-            # the same value (feature switches), but an argument sharing a
-            # name silently overwrites the other parameter's value.
-            names_counter = Counter(param.name for param in params)
-            duplicate_names = (
-                name for name, count in names_counter.items() if count > 1
-            )
+            # Options may share a name on purpose, to compete for one value.
+            by_name: dict[str, list[Parameter]] = {}
 
-            for duplicate_name in duplicate_names:
-                sharers = [param for param in params if param.name == duplicate_name]
+            for param in params:
+                by_name.setdefault(param.name, []).append(param)
+
+            for name, sharers in by_name.items():
+                if len(sharers) < 2:
+                    continue
 
                 if help_option in sharers:
                     warnings.warn(
-                        (
-                            f"The name {duplicate_name!r} is reserved for the "
-                            "automatic help option. Give the parameter a "
-                            "different name."
-                        ),
+                        f"The name {name!r} is reserved for the "
+                        "automatic help option. Give the parameter a "
+                        "different name.",
                         stacklevel=3,
                     )
                 elif any(isinstance(param, Argument) for param in sharers):
                     warnings.warn(
-                        (
-                            f"The name {duplicate_name!r} is used by an argument "
-                            "and another parameter. They will overwrite each "
-                            "other's value during parsing. Give each parameter "
-                            "a unique name."
-                        ),
+                        f"The name {name!r} is used by an argument "
+                        "and another parameter. They will overwrite each "
+                        "other's value during parsing. Give each parameter "
+                        "a unique name.",
                         stacklevel=3,
                     )
 
         return params
 
     def format_usage(self, ctx: Context, formatter: HelpFormatter) -> None:
-        """Writes the usage line into the formatter.
-
-        This is a low-level method called by :meth:`get_usage`.
-        """
-        pieces = self.collect_usage_pieces(ctx)
-        formatter.write_usage(ctx.command_path, " ".join(pieces))
+        formatter.write_usage(
+            ctx.command_path, " ".join(self.collect_usage_pieces(ctx))
+        )
 
     def collect_usage_pieces(self, ctx: Context) -> list[str]:
-        """Returns all the pieces that go into the usage line and returns
-        it as a list of strings.
-        """
-        rv = [self.options_metavar] if self.options_metavar else []
+        pieces = [self.options_metavar] if self.options_metavar else []
 
         for param in self.get_params(ctx):
-            rv.extend(param.get_usage_pieces(ctx))
+            pieces += param.get_usage_pieces(ctx)
 
-        return rv
+        return pieces
 
     def get_help_option_names(self, ctx: Context) -> list[str]:
-        """Returns the names for the help option.
-
-        Drops duplicates and names already reserved by another parameter. Order of
-        :attr:`Context.help_option_names` is preserved, so the result is stable.
-
-        .. versionchanged:: 8.5.0
-            Names keep their declaration order.
-        """
-        all_names = dict.fromkeys(ctx.help_option_names)
-        for param in self.params:
-            for name in (*param.opts, *param.secondary_opts):
-                all_names.pop(name, None)
-        return list(all_names)
+        taken = {
+            opt for param in self.params for opt in (*param.opts, *param.secondary_opts)
+        }
+        return [
+            name for name in dict.fromkeys(ctx.help_option_names) if name not in taken
+        ]
 
     def get_help_option(self, ctx: Context) -> Option | None:
-        """Returns the help option object.
+        names = self.get_help_option_names(ctx)
 
-        Skipped if :attr:`add_help_option` is ``False``.
-
-        .. versionchanged:: 8.5.0
-            The help option stores its value under the reserved name
-            ``_click_default_help``, so a parameter named ``help`` no
-            longer breaks parsing.
-
-        .. versionchanged:: 8.1.8
-            The help option is now cached to avoid creating it multiple times.
-        """
-        help_option_names = self.get_help_option_names(ctx)
-
-        if not help_option_names or not self.add_help_option:
+        if not names or not self.add_help_option:
             return None
 
-        # Cache the help option object in private _help_option attribute to
-        # avoid creating it multiple times. Not doing this will break the
-        # callback ordering by iter_params_for_processing(), which relies on
-        # object comparison.
+        # Created once: parameters are ordered and compared by identity.
         if self._help_option is None:
-            # Avoid circular import.
             from .decorators import help_option
 
-            # The help option never exposes its value, so it uses a reserved
-            # storage name, keeping it clear of user parameters (like an
-            # argument named "help") that would otherwise clobber its value.
-            help_option(*help_option_names, _HELP_OPTION_STORAGE_NAME)(self)
-            self._help_option = self.params.pop()  # type: ignore[assignment]
+            help_option(*names, _HELP_OPTION_STORAGE_NAME)(self)
+            self._help_option = t.cast(Option, self.params.pop())
 
         return self._help_option
 
     def make_parser(self, ctx: Context) -> _OptionParser:
-        """Creates the underlying option parser for this command."""
         parser = _OptionParser(ctx)
+
         for param in self.get_params(ctx):
             param.add_to_parser(parser, ctx)
+
         return parser
 
     def get_help(self, ctx: Context) -> str:
-        """Formats the help into a string and returns it.
-
-        Calls :meth:`format_help` internally.
-        """
         formatter = ctx.make_formatter()
         self.format_help(ctx, formatter)
         return formatter.getvalue().rstrip("\n")
 
     def get_short_help_str(self, limit: int = 45) -> str:
-        """Gets short help for the command or makes it by shortening the
-        long help string.
-        """
         if self.short_help:
             text = inspect.cleandoc(self.short_help)
         elif self.help:
@@ -1280,75 +715,59 @@ class Command:
         return text.strip()
 
     def format_help(self, ctx: Context, formatter: HelpFormatter) -> None:
-        """Writes the help into the formatter if it exists.
-
-        This is a low-level method called by :meth:`get_help`.
-
-        This calls the following methods:
-
-        -   :meth:`format_usage`
-        -   :meth:`format_help_text`
-        -   :meth:`format_arguments`
-        -   :meth:`format_options`
-        -   :meth:`format_epilog`
-        """
         self.format_usage(ctx, formatter)
         self.format_help_text(ctx, formatter)
         self.format_arguments(ctx, formatter)
         self.format_options(ctx, formatter)
         self.format_epilog(ctx, formatter)
 
+    @staticmethod
+    def _write_indented(formatter: HelpFormatter, text: str) -> None:
+        formatter.write_paragraph()
+
+        with formatter.indentation():
+            formatter.write_text(text)
+
     def format_help_text(self, ctx: Context, formatter: HelpFormatter) -> None:
-        """Writes the help text to the formatter if it exists."""
+        text = ""
+
         if self.help is not None:
-            # truncate the help text to the first form feed
+            # A form feed ends the part of the help that is shown.
             text = inspect.cleandoc(self.help).partition("\f")[0]
-        else:
-            text = ""
 
         if self.deprecated:
-            label = _format_deprecated_label(self.deprecated)
-            text = f"{text} {label}" if text else label
+            text = _append_deprecated_label(text, self.deprecated)
 
         if text:
-            formatter.write_paragraph()
-
-            with formatter.indentation():
-                formatter.write_text(text)
+            self._write_indented(formatter, text)
 
     def format_options(self, ctx: Context, formatter: HelpFormatter) -> None:
-        """Writes all the options into the formatter if they exist."""
-        opts = []
-        for param in self.get_params(ctx):
-            rv = param.get_help_record(ctx)
-            if rv is not None and not isinstance(param, Argument):
-                opts.append(rv)
+        records = [
+            record
+            for param in self.get_params(ctx)
+            if (record := param.get_help_record(ctx)) is not None
+            and not isinstance(param, Argument)
+        ]
 
-        if opts:
+        if records:
             with formatter.section(_("Options")):
-                formatter.write_dl(opts)
+                formatter.write_dl(records)
 
     def format_arguments(self, ctx: Context, formatter: HelpFormatter) -> None:
-        """Writes all arguments into the formatter, if at least one is documented.
+        arguments = [
+            param for param in self.get_params(ctx) if isinstance(param, Argument)
+        ]
 
-        An argument with no help gets an empty description, the same way an option
-        with no help does. That keeps the section an exhaustive list of the
-        positional arguments, matching the usage line.
-        """
-        args = [param for param in self.get_params(ctx) if isinstance(param, Argument)]
-
-        if any(arg.help is not None for arg in args):
+        # The section appears as soon as one argument documents itself.
+        if any(argument.help is not None for argument in arguments):
             with formatter.section(_("Positional arguments")):
-                formatter.write_dl([arg.get_help_record(ctx) for arg in args])
+                formatter.write_dl(
+                    [argument.get_help_record(ctx) for argument in arguments]
+                )
 
     def format_epilog(self, ctx: Context, formatter: HelpFormatter) -> None:
-        """Writes the epilog into the formatter if it exists."""
         if self.epilog:
-            epilog = inspect.cleandoc(self.epilog)
-            formatter.write_paragraph()
-
-            with formatter.indentation():
-                formatter.write_text(epilog)
+            self._write_indented(formatter, inspect.cleandoc(self.epilog))
 
     def make_context(
         self,
@@ -1357,34 +776,12 @@ class Command:
         parent: Context | None = None,
         **extra: t.Any,
     ) -> Context:
-        """This function when given an info name and arguments will kick
-        off the parsing and create a new :class:`Context`.  It does not
-        invoke the actual command callback though.
-
-        To quickly customize the context class used without overriding
-        this method, set the :attr:`context_class` attribute.
-
-        :param info_name: the info name for this invocation.  Generally this
-                          is the most descriptive name for the script or
-                          command.  For the toplevel script it's usually
-                          the name of the script, for commands below it's
-                          the name of the command.
-        :param args: the arguments to parse as list of strings.
-        :param parent: the parent context if available.
-        :param extra: extra keyword arguments forwarded to the context
-                      constructor.
-
-        .. versionchanged:: 8.0
-            Added the :attr:`context_class` attribute.
-        """
-        for key, value in self.context_settings.items():
-            if key not in extra:
-                extra[key] = value
-
-        ctx = self.context_class(self, info_name=info_name, parent=parent, **extra)
+        settings = {**self.context_settings, **extra}
+        ctx = self.context_class(self, info_name=info_name, parent=parent, **settings)
 
         with ctx.scope(cleanup=False):
             self.parse_args(ctx, args)
+
         return ctx
 
     def parse_args(self, ctx: Context, args: list[str]) -> list[str]:
@@ -1392,17 +789,13 @@ class Command:
             raise NoArgsIsHelpError(ctx)
 
         parser = self.make_parser(ctx)
-        opts, args, param_order = parser.parse_args(args=args)
+        opts, args, given = parser.parse_args(args=args)
 
-        for param in iter_params_for_processing(param_order, self.get_params(ctx)):
-            _, args = param.handle_parse_result(ctx, opts, args)
+        for param in iter_params_for_processing(given, self.get_params(ctx)):
+            args = param.handle_parse_result(ctx, opts, args)[1]
 
-        # We now have all parameters' values into `ctx.params`, but the data may contain
-        # the `UNSET` sentinel.
-        # Convert `UNSET` to `None` to ensure that the user doesn't see `UNSET`.
-        #
-        # Waiting until after the initial parse to convert allows us to treat `UNSET`
-        # more like a missing value when multiple params use the same name.
+        # UNSET stays in place until every parameter is processed, so that
+        # parameters sharing a name see which of them found no value.
         for name, value in ctx.params.items():
             if value is UNSET:
                 ctx.params[name] = None
@@ -1421,65 +814,55 @@ class Command:
         return args
 
     def invoke(self, ctx: Context) -> t.Any:
-        """Given a context, this invokes the attached callback (if it exists)
-        in the right way.
-        """
         if self.deprecated:
-            message = _(
-                "DeprecationWarning: The command {name!r} is deprecated.{extra_message}"
-            ).format(
-                name=self.name,
-                extra_message=_format_deprecated_suffix(self.deprecated),
+            _echo_deprecation(
+                _(
+                    "DeprecationWarning: The command {name!r} is deprecated."
+                    "{extra_message}"
+                ).format(
+                    name=self.name,
+                    extra_message=_format_deprecated_suffix(self.deprecated),
+                )
             )
-            echo(style(message, fg="red"), err=True)
 
         if self.callback is not None:
             return ctx.invoke(self.callback, **ctx.params)
 
     def shell_complete(self, ctx: Context, incomplete: str) -> list[CompletionItem]:
-        """Return a list of completions for the incomplete value. Looks
-        at the names of options and chained multi-commands.
-
-        Any command could be part of a chained multi-command, so sibling
-        commands are valid at any point during command completion.
-
-        :param ctx: Invocation context for this command.
-        :param incomplete: Value being completed. May be empty.
-
-        .. versionadded:: 8.0
-        """
         from click.shell_completion import CompletionItem
 
         results: list[CompletionItem] = []
 
         if incomplete and not incomplete[0].isalnum():
             for param in self.get_params(ctx):
+                if not isinstance(param, Option) or param.hidden:
+                    continue
+
+                # An option that was given is offered again only when it
+                # can be given several times.
                 if (
-                    not isinstance(param, Option)
-                    or param.hidden
-                    or (
-                        not param.multiple
-                        and ctx.get_parameter_source(param.name)
-                        is ParameterSource.COMMANDLINE
-                    )
+                    not param.multiple
+                    and ctx.get_parameter_source(param.name)
+                    is ParameterSource.COMMANDLINE
                 ):
                     continue
 
-                results.extend(
+                results += [
                     CompletionItem(name, help=param.help)
-                    for name in [*param.opts, *param.secondary_opts]
+                    for name in (*param.opts, *param.secondary_opts)
                     if name.startswith(incomplete)
-                )
+                ]
 
+        # The subcommands of a chained ancestor can follow this command.
         while ctx.parent is not None:
             ctx = ctx.parent
 
             if isinstance(ctx.command, Group) and ctx.command.chain:
-                results.extend(
+                results += [
                     CompletionItem(name, help=command.get_short_help_str())
                     for name, command in _complete_visible_commands(ctx, incomplete)
                     if name not in ctx._protected_args
-                )
+                ]
 
         return results
 
@@ -1512,68 +895,22 @@ class Command:
         windows_expand_args: bool = True,
         **extra: t.Any,
     ) -> t.Any:
-        """This is the way to invoke a script with all the bells and
-        whistles as a command line application.  This will always terminate
-        the application after a call.  If this is not wanted, ``SystemExit``
-        needs to be caught.
-
-        This method is also available by directly calling the instance of
-        a :class:`Command`.
-
-        :param args: the arguments that should be used for parsing.  If not
-                     provided, ``sys.argv[1:]`` is used.
-        :param prog_name: the program name that should be used.  By default
-                          the program name is constructed by taking the file
-                          name from ``sys.argv[0]``.
-        :param complete_var: the environment variable that controls the
-                             bash completion support.  The default is
-                             ``"_<prog_name>_COMPLETE"`` with prog_name in
-                             uppercase.
-        :param standalone_mode: the default behavior is to invoke the script
-                                in standalone mode.  Click will then
-                                handle exceptions and convert them into
-                                error messages and the function will never
-                                return but shut down the interpreter.  If
-                                this is set to `False` they will be
-                                propagated to the caller and the return
-                                value of this function is the return value
-                                of :meth:`invoke`.
-        :param windows_expand_args: Expand glob patterns, user dir, and
-            env vars in command line args on Windows.
-        :param extra: extra keyword arguments are forwarded to the context
-                      constructor.  See :class:`Context` for more information.
-
-        .. versionchanged:: 8.0.1
-            Added the ``windows_expand_args`` parameter to allow
-            disabling command line arg expansion on Windows.
-
-        .. versionchanged:: 8.0
-            When taking arguments from ``sys.argv`` on Windows, glob
-            patterns, user dir, and env vars are expanded.
-
-        .. versionchanged:: 3.0
-           Added the ``standalone_mode`` parameter.
-        """
-        if args is None:
+        if args is not None:
+            args = list(args)
+        else:
             args = sys.argv[1:]
 
             if os.name == "nt" and windows_expand_args:
                 args = _expand_args(args)
-        else:
-            args = list(args)
 
         if prog_name is None:
             prog_name = _detect_program_name()
 
-        # Process shell completion requests and exit early.
         self._main_shell_completion(extra, prog_name, complete_var)
 
-        # Every handler below takes the same two steps: propagate when
-        # standalone mode is disabled, otherwise collect the message and the
-        # exit code, and leave both to the teardown after the ``try``. The
-        # teardown writes the message and exits, and the outermost handler
-        # holds one policy for every interrupt arriving that late: the
-        # message may be lost, the intended exit code still wins.
+        # In standalone mode each handler notes what to print and the exit
+        # code, and both happen after the inner ``try``. An interrupt that
+        # arrives during that printing may lose the message, never the code.
         report: cabc.Callable[[], None] | None = None
         exit_code = 1
 
@@ -1581,26 +918,15 @@ class Command:
             try:
                 with self.make_context(prog_name, args, **extra) as ctx:
                     rv = self.invoke(ctx)
+
                     if not standalone_mode:
                         return rv
-                    # it's not safe to `ctx.exit(rv)` here!
-                    # note that `rv` may actually contain data like "1" which
-                    # has obvious effects
-                    # more subtle case: `rv=[None, None]` can come out of
-                    # chained commands which all returned `None` -- so it's not
-                    # even always obvious that `rv` indicates success/failure
-                    # by its truthiness/falsiness
+
+                    # The return value is not an exit code: commands
+                    # return arbitrary data.
                     ctx.exit()
             except Exit as e:
                 if not standalone_mode:
-                    # in non-standalone mode, return the exit code
-                    # note that this is only reached if `self.invoke` above raises
-                    # an Exit explicitly -- thus bypassing the check there which
-                    # would return its result
-                    # the results of non-standalone execution may therefore be
-                    # somewhat ambiguous: if there are codepaths which lead to
-                    # `ctx.exit(1)` and to `return 1`, the caller won't be able to
-                    # tell the difference between the two
                     return e.exit_code
 
                 exit_code = e.exit_code
@@ -1610,7 +936,7 @@ class Command:
 
                 report = _echo_aborted
             except (EOFError, KeyboardInterrupt) as e:
-                # The blank line closes the terminal's ``^C`` echo.
+                # Ends the line on which the terminal echoed "^C".
                 echo(file=sys.stderr)
 
                 if not standalone_mode:
@@ -1645,38 +971,28 @@ class Command:
         prog_name: str,
         complete_var: str | None = None,
     ) -> None:
-        """Check if the shell is asking for tab completion, process
-        that, then exit early. Called from :meth:`main` before the
-        program is invoked.
-
-        :param prog_name: Name of the executable in the shell.
-        :param complete_var: Name of the environment variable that holds
-            the completion instruction. Defaults to
-            ``_{PROG_NAME}_COMPLETE``.
-
-        .. versionchanged:: 8.2.0
-            Dots (``.``) in ``prog_name`` are replaced with underscores (``_``).
-        """
         if complete_var is None:
-            complete_name = prog_name.replace("-", "_").replace(".", "_")
-            complete_var = f"_{complete_name}_COMPLETE".upper()
+            identifier = prog_name.replace("-", "_").replace(".", "_")
+            complete_var = f"_{identifier}_COMPLETE".upper()
 
         instruction = os.environ.get(complete_var)
 
-        if not instruction:
-            return
+        if instruction:
+            from .shell_completion import shell_complete
 
-        from .shell_completion import shell_complete
-
-        rv = shell_complete(self, ctx_args, prog_name, complete_var, instruction)
-        sys.exit(rv)
+            sys.exit(
+                shell_complete(self, ctx_args, prog_name, complete_var, instruction)
+            )
 
     def __call__(self, *args: t.Any, **kwargs: t.Any) -> t.Any:
-        """Alias for :meth:`main`."""
         return self.main(*args, **kwargs)
 
 
 class _FakeSubclassCheck(type):
+    """Makes every instance and subclass of the class's base pass for one
+    of the class, for the deprecated aliases of ``Command`` and ``Group``.
+    """
+
     def __subclasscheck__(cls, subclass: type) -> bool:
         return issubclass(subclass, cls.__bases__[0])
 
@@ -1685,64 +1001,17 @@ class _FakeSubclassCheck(type):
 
 
 class _BaseCommand(Command, metaclass=_FakeSubclassCheck):
-    """
-    .. deprecated:: 8.2
-        Will be removed in Click 9.0. Use ``Command`` instead.
-    """
+    pass
 
 
 class Group(Command):
-    """A group is a command that nests other commands (or more groups).
-
-    :param name: The name of the group command.
-    :param commands: Map names to :class:`Command` objects. Can be a list, which
-        will use :attr:`Command.name` as the keys.
-    :param invoke_without_command: Invoke the group's callback even if a
-        subcommand is not given.
-    :param no_args_is_help: If no arguments are given, show the group's help and
-        exit. Defaults to the opposite of ``invoke_without_command``.
-    :param subcommand_metavar: How to represent the subcommand argument in help.
-        The default will represent whether ``chain`` is set or not.
-    :param chain: Allow passing more than one subcommand argument. After parsing
-        a command's arguments, if any arguments remain another command will be
-        matched, and so on.
-    :param result_callback: A function to call after the group's and
-        subcommand's callbacks. The value returned by the subcommand is passed.
-        If ``chain`` is enabled, the value will be a list of values returned by
-        all the commands. If ``invoke_without_command`` is enabled, the value
-        will be the value returned by the group's callback, or an empty list if
-        ``chain`` is enabled.
-    :param kwargs: Other arguments passed to :class:`Command`.
-
-    .. versionchanged:: 8.0
-        The ``commands`` argument can be a list of command objects.
-
-    .. versionchanged:: 8.2
-        Merged with and replaces the ``MultiCommand`` base class.
-    """
-
     allow_extra_args = True
     allow_interspersed_args = False
 
-    #: If set, this is used by the group's :meth:`command` decorator
-    #: as the default :class:`Command` class. This is useful to make all
-    #: subcommands use a custom command class.
-    #:
-    #: .. versionadded:: 8.0
+    # The default ``cls`` of the command() and group() decorators. For
+    # group_class, the value ``type`` stands for this group's own class.
     command_class: type[Command] | None = None
-
-    #: If set, this is used by the group's :meth:`group` decorator
-    #: as the default :class:`Group` class. This is useful to make all
-    #: subgroups use a custom group class.
-    #:
-    #: If set to the special value :class:`type` (literally
-    #: ``group_class = type``), this group's class will be used as the
-    #: default class. This makes a custom group class continue to make
-    #: custom groups.
-    #:
-    #: .. versionadded:: 8.0
     group_class: type[Group | type] | None = None
-    # Literal[type] isn't valid, so use Type[type]
 
     commands: cabc.MutableMapping[str, Command]
     invoke_without_command: bool
@@ -1767,46 +1036,38 @@ class Group(Command):
 
         if commands is None:
             commands = {}
-        elif isinstance(commands, abc.Sequence):
+        elif isinstance(commands, cabc.Sequence):
             commands = {c.name: c for c in commands if c.name is not None}
 
-        #: The registered subcommands by their exported names.
         self.commands = commands
-
-        if no_args_is_help is None:
-            no_args_is_help = not invoke_without_command
-
-        self.no_args_is_help = no_args_is_help
+        self.no_args_is_help = (
+            not invoke_without_command if no_args_is_help is None else no_args_is_help
+        )
         self.invoke_without_command = invoke_without_command
 
         if subcommand_metavar is None:
-            # When the group can run without a subcommand, the leading command
-            # token is optional, so wrap it in brackets to reflect that.
+            # Brackets show that the group runs without a subcommand too.
+            first = "COMMAND1" if chain else "COMMAND"
+
+            if invoke_without_command:
+                first = f"[{first}]"
+
+            subcommand_metavar = f"{first} [ARGS]..."
+
             if chain:
-                if invoke_without_command:
-                    subcommand_metavar = "[COMMAND1] [ARGS]... [COMMAND2 [ARGS]...]..."
-                else:
-                    subcommand_metavar = "COMMAND1 [ARGS]... [COMMAND2 [ARGS]...]..."
-            elif invoke_without_command:
-                subcommand_metavar = "[COMMAND] [ARGS]..."
-            else:
-                subcommand_metavar = "COMMAND [ARGS]..."
+                subcommand_metavar += " [COMMAND2 [ARGS]...]..."
 
         self.subcommand_metavar = subcommand_metavar
         self.chain = chain
-        # The result callback that is stored. This can be set or
-        # overridden with the :func:`result_callback` decorator.
         self._result_callback = result_callback
 
-        if self.chain:
-            for param in self.params:
-                if isinstance(param, Argument) and not param.required:
-                    raise RuntimeError(
-                        "A group in chain mode cannot have optional arguments."
-                    )
+        if chain and any(
+            isinstance(param, Argument) and not param.required
+            for param in self.params
+        ):
+            raise RuntimeError("A group in chain mode cannot have optional arguments.")
 
     def to_info_dict(self, ctx: Context) -> dict[str, t.Any]:
-        info_dict = super().to_info_dict(ctx)
         commands = {}
 
         for name in self.list_commands(ctx):
@@ -1820,18 +1081,47 @@ class Group(Command):
             with sub_ctx.scope(cleanup=False):
                 commands[name] = command.to_info_dict(sub_ctx)
 
-        info_dict.update(commands=commands, chain=self.chain)
-        return info_dict
+        return {**super().to_info_dict(ctx), "commands": commands, "chain": self.chain}
 
     def add_command(self, cmd: Command, name: str | None = None) -> None:
-        """Registers another :class:`Command` with this group.  If the name
-        is not provided, the name of the command is used.
-        """
         name = name or cmd.name
+
         if name is None:
             raise TypeError("Command has no name.")
+
         _check_nested_chain(self, name, cmd, register=True)
         self.commands[name] = cmd
+
+    def _registering(
+        self,
+        factory: t.Callable[..., t.Any],
+        kind: str,
+        default_cls: t.Any,
+        args: tuple[t.Any, ...],
+        kwargs: dict[str, t.Any],
+    ) -> t.Any:
+        """The decorator ``factory`` (command or group) with ``args`` and
+        ``kwargs``, which also adds what it creates to this group. Applied
+        at once when the only argument is the function to decorate.
+        """
+        func = None
+
+        if args and callable(args[0]):
+            assert len(args) == 1 and not kwargs, (
+                f"Use '{kind}(**kwargs)(callable)' to provide arguments."
+            )
+            (func,) = args
+            args = ()
+
+        if default_cls is not None and kwargs.get("cls") is None:
+            kwargs["cls"] = default_cls
+
+        def decorator(f: t.Callable[..., t.Any]) -> Command:
+            cmd: Command = factory(*args, **kwargs)(f)
+            self.add_command(cmd)
+            return cmd
+
+        return decorator if func is None else decorator(func)
 
     @t.overload
     def command(self, __func: t.Callable[..., t.Any]) -> Command: ...
@@ -1844,43 +1134,11 @@ class Group(Command):
     def command(
         self, *args: t.Any, **kwargs: t.Any
     ) -> t.Callable[[t.Callable[..., t.Any]], Command] | Command:
-        """A shortcut decorator for declaring and attaching a command to
-        the group. This takes the same arguments as :func:`command` and
-        immediately registers the created command with this group by
-        calling :meth:`add_command`.
-
-        To customize the command class used, set the
-        :attr:`command_class` attribute.
-
-        .. versionchanged:: 8.1
-            This decorator can be applied without parentheses.
-
-        .. versionchanged:: 8.0
-            Added the :attr:`command_class` attribute.
-        """
         from .decorators import command
 
-        func: t.Callable[..., t.Any] | None = None
-
-        if args and callable(args[0]):
-            assert len(args) == 1 and not kwargs, (
-                "Use 'command(**kwargs)(callable)' to provide arguments."
-            )
-            (func,) = args
-            args = ()
-
-        if self.command_class and kwargs.get("cls") is None:
-            kwargs["cls"] = self.command_class
-
-        def decorator(f: t.Callable[..., t.Any]) -> Command:
-            cmd: Command = command(*args, **kwargs)(f)
-            self.add_command(cmd)
-            return cmd
-
-        if func is not None:
-            return decorator(func)
-
-        return decorator
+        return self._registering(
+            command, "command", self.command_class or None, args, kwargs
+        )
 
     @t.overload
     def group(self, __func: t.Callable[..., t.Any]) -> Group: ...
@@ -1893,202 +1151,112 @@ class Group(Command):
     def group(
         self, *args: t.Any, **kwargs: t.Any
     ) -> t.Callable[[t.Callable[..., t.Any]], Group] | Group:
-        """A shortcut decorator for declaring and attaching a group to
-        the group. This takes the same arguments as :func:`group` and
-        immediately registers the created group with this group by
-        calling :meth:`add_command`.
-
-        To customize the group class used, set the :attr:`group_class`
-        attribute.
-
-        .. versionchanged:: 8.1
-            This decorator can be applied without parentheses.
-
-        .. versionchanged:: 8.0
-            Added the :attr:`group_class` attribute.
-        """
         from .decorators import group
 
-        func: t.Callable[..., t.Any] | None = None
-
-        if args and callable(args[0]):
-            assert len(args) == 1 and not kwargs, (
-                "Use 'group(**kwargs)(callable)' to provide arguments."
-            )
-            (func,) = args
-            args = ()
-
-        if self.group_class is not None and kwargs.get("cls") is None:
-            if self.group_class is type:
-                kwargs["cls"] = type(self)
-            else:
-                kwargs["cls"] = self.group_class
-
-        def decorator(f: t.Callable[..., t.Any]) -> Group:
-            cmd: Group = group(*args, **kwargs)(f)
-            self.add_command(cmd)
-            return cmd
-
-        if func is not None:
-            return decorator(func)
-
-        return decorator
+        cls = type(self) if self.group_class is type else self.group_class
+        return self._registering(group, "group", cls, args, kwargs)
 
     def result_callback(self, replace: bool = False) -> t.Callable[[F], F]:
-        """Adds a result callback to the command.  By default if a
-        result callback is already registered this will chain them but
-        this can be disabled with the `replace` parameter.  The result
-        callback is invoked with the return value of the subcommand
-        (or the list of return values from all subcommands if chaining
-        is enabled) as well as the parameters as they would be passed
-        to the main callback.
-
-        Example::
-
-            @click.group()
-            @click.option('-i', '--input', default=23)
-            def cli(input):
-                return 42
-
-            @cli.result_callback()
-            def process_result(result, input):
-                return result + input
-
-        :param replace: if set to `True` an already existing result
-                        callback will be removed.
-
-        .. versionchanged:: 8.0
-            Renamed from ``resultcallback``.
-
-        .. versionadded:: 3.0
-        """
-
         def decorator(f: F) -> F:
-            old_callback = self._result_callback
+            previous = self._result_callback
 
-            if old_callback is None or replace:
+            if previous is None or replace:
                 self._result_callback = f
                 return f
 
+            # Chain: the new callback receives the previous one's result.
             def function(value: t.Any, /, *args: t.Any, **kwargs: t.Any) -> t.Any:
-                inner = old_callback(value, *args, **kwargs)
-                return f(inner, *args, **kwargs)
+                return f(previous(value, *args, **kwargs), *args, **kwargs)
 
-            self._result_callback = rv = update_wrapper(t.cast(F, function), f)
-            return rv  # type: ignore[return-value]
+            self._result_callback = chained = update_wrapper(t.cast(F, function), f)
+            return chained  # type: ignore[return-value]
 
         return decorator
 
     def get_command(self, ctx: Context, cmd_name: str) -> Command | None:
-        """Given a context and a command name, this returns a :class:`Command`
-        object if it exists or returns ``None``.
-        """
         return self.commands.get(cmd_name)
 
     def list_commands(self, ctx: Context) -> list[str]:
-        """Returns a list of subcommand names in the order they should appear."""
         return sorted(self.commands)
 
     def collect_usage_pieces(self, ctx: Context) -> list[str]:
-        rv = super().collect_usage_pieces(ctx)
-        rv.append(self.subcommand_metavar)
-        return rv
+        return [*super().collect_usage_pieces(ctx), self.subcommand_metavar]
 
     def format_options(self, ctx: Context, formatter: HelpFormatter) -> None:
         super().format_options(ctx, formatter)
         self.format_commands(ctx, formatter)
 
     def format_commands(self, ctx: Context, formatter: HelpFormatter) -> None:
-        """Extra format methods for multi methods that adds all the commands
-        after the options.
-        """
-        commands = []
-        for subcommand in self.list_commands(ctx):
-            cmd = self.get_command(ctx, subcommand)
-            # What is this, the tool lied about a command.  Ignore it
-            if cmd is None:
-                continue
-            if cmd.hidden:
-                continue
+        visible = [
+            (name, command)
+            for name in self.list_commands(ctx)
+            if (command := self.get_command(ctx, name)) is not None
+            and not command.hidden
+        ]
 
-            commands.append((subcommand, cmd))
+        if not visible:
+            return
 
-        # allow for 3 times the default spacing
-        if len(commands):
-            limit = formatter.width - 6 - max(len(cmd[0]) for cmd in commands)
+        # Leaves room for three times the default column spacing.
+        limit = formatter.width - 6 - max(len(name) for name, command in visible)
 
-            rows = []
-            for subcommand, cmd in commands:
-                help = cmd.get_short_help_str(limit)
-                rows.append((subcommand, help))
-
-            if rows:
-                with formatter.section(_("Commands")):
-                    formatter.write_dl(rows)
+        with formatter.section(_("Commands")):
+            formatter.write_dl(
+                [(name, command.get_short_help_str(limit)) for name, command in visible]
+            )
 
     def parse_args(self, ctx: Context, args: list[str]) -> list[str]:
-        if not args and self.no_args_is_help and not ctx.resilient_parsing:
-            raise NoArgsIsHelpError(ctx)
-
         rest = super().parse_args(ctx, args)
 
         if self.chain:
-            ctx._protected_args = rest
-            ctx.args = []
+            ctx._protected_args, ctx.args = rest, []
         elif rest:
             ctx._protected_args, ctx.args = rest[:1], rest[1:]
 
         return ctx.args
 
     def invoke(self, ctx: Context) -> t.Any:
-        def _process_result(value: t.Any) -> t.Any:
-            if self._result_callback is not None:
-                value = ctx.invoke(self._result_callback, value, **ctx.params)
-            return value
+        def finish(value: t.Any) -> t.Any:
+            if self._result_callback is None:
+                return value
+
+            return ctx.invoke(self._result_callback, value, **ctx.params)
 
         if not ctx._protected_args:
-            if self.invoke_without_command:
-                # No subcommand was invoked, so the result callback is
-                # invoked with the group return value for regular
-                # groups, or an empty list for chained groups.
-                with ctx:
-                    rv = super().invoke(ctx)
-                    return _process_result([] if self.chain else rv)
-            ctx.fail(_("Missing command."))
+            if not self.invoke_without_command:
+                ctx.fail(_("Missing command."))
 
-        # Fetch args back out
+            # Without a subcommand the result callback gets the group's
+            # own return value, or an empty list from a chained group.
+            with ctx:
+                rv = super().invoke(ctx)
+                return finish([] if self.chain else rv)
+
         args = [*ctx._protected_args, *ctx.args]
         ctx.args = []
         ctx._protected_args = []
 
-        # If we're not in chain mode, we only allow the invocation of a
-        # single command but we also inform the current context about the
-        # name of the command to invoke.
-        if not self.chain:
-            # Make sure the context is entered so we do not clean up
-            # resources until the result processor has worked.
-            with ctx:
+        # The group's context stays entered, so that its resources live
+        # until the result callback has run.
+        with ctx:
+            if not self.chain:
                 cmd_name, cmd, args = self.resolve_command(ctx, args)
                 assert cmd is not None
                 ctx.invoked_subcommand = cmd_name
                 super().invoke(ctx)
                 sub_ctx = cmd.make_context(cmd_name, args, parent=ctx)
-                with sub_ctx:
-                    return _process_result(sub_ctx.command.invoke(sub_ctx))
 
-        # In chain mode we create the contexts step by step, but after the
-        # base command has been invoked.  Because at that point we do not
-        # know the subcommands yet, the invoked subcommand attribute is
-        # set to ``*`` to inform the command that subcommands are executed
-        # but nothing else.
-        with ctx:
+                with sub_ctx:
+                    return finish(sub_ctx.command.invoke(sub_ctx))
+
+            # The group's callback runs before any subcommand is parsed,
+            # so it only learns that there are some.
             ctx.invoked_subcommand = "*" if args else None
             super().invoke(ctx)
 
-            # Otherwise we make every single context and invoke them in a
-            # chain.  In that case the return value to the result processor
-            # is the list of all invoked subcommand's results.
-            contexts = []
+            # Every subcommand is parsed before the first one runs.
+            sub_contexts = []
+
             while args:
                 cmd_name, cmd, args = self.resolve_command(ctx, args)
                 assert cmd is not None
@@ -2099,84 +1267,54 @@ class Group(Command):
                     allow_extra_args=True,
                     allow_interspersed_args=False,
                 )
-                contexts.append(sub_ctx)
+                sub_contexts.append(sub_ctx)
                 args, sub_ctx.args = sub_ctx.args, []
 
-            rv = []
-            for sub_ctx in contexts:
+            results = []
+
+            for sub_ctx in sub_contexts:
                 with sub_ctx:
-                    rv.append(sub_ctx.command.invoke(sub_ctx))
-            return _process_result(rv)
+                    results.append(sub_ctx.command.invoke(sub_ctx))
+
+            return finish(results)
 
     def resolve_command(
         self, ctx: Context, args: list[str]
     ) -> tuple[str | None, Command | None, list[str]]:
         cmd_name = make_str(args[0])
-
-        # Get the command
         cmd = self.get_command(ctx, cmd_name)
 
-        # If we can't find the command but there is a normalization
-        # function available, we try with that one.
         if cmd is None and ctx.token_normalize_func is not None:
             cmd_name = ctx.token_normalize_func(cmd_name)
             cmd = self.get_command(ctx, cmd_name)
 
-        # If we don't find the command we want to show an error message
-        # to the user that it was not provided.  However, there is
-        # something else we should do: if the first argument looks like
-        # an option we want to kick off parsing again for arguments to
-        # resolve things like --help which now should go to the main
-        # place.
         if cmd is None and not ctx.resilient_parsing:
+            # What looks like an option is parsed as one of the group's,
+            # which reports it or handles it, like --help.
             if _split_opt(cmd_name)[0]:
                 self.parse_args(ctx, args)
+
             raise NoSuchCommand(cmd_name, possibilities=self.commands, ctx=ctx)
+
         return cmd_name if cmd else None, cmd, args[1:]
 
     def shell_complete(self, ctx: Context, incomplete: str) -> list[CompletionItem]:
-        """Return a list of completions for the incomplete value. Looks
-        at the names of options, subcommands, and chained
-        multi-commands.
-
-        :param ctx: Invocation context for this command.
-        :param incomplete: Value being completed. May be empty.
-
-        .. versionadded:: 8.0
-        """
         from click.shell_completion import CompletionItem
 
-        results = [
-            CompletionItem(name, help=command.get_short_help_str())
-            for name, command in _complete_visible_commands(ctx, incomplete)
+        return [
+            *(
+                CompletionItem(name, help=command.get_short_help_str())
+                for name, command in _complete_visible_commands(ctx, incomplete)
+            ),
+            *super().shell_complete(ctx, incomplete),
         ]
-        results.extend(super().shell_complete(ctx, incomplete))
-        return results
 
 
 class _MultiCommand(Group, metaclass=_FakeSubclassCheck):
-    """
-    .. deprecated:: 8.2
-        Will be removed in Click 9.0. Use ``Group`` instead.
-    """
+    pass
 
 
 class CommandCollection(Group):
-    """A :class:`Group` that looks up subcommands on other groups. If a command
-    is not found on this group, each registered source is checked in order.
-    Parameters on a source are not added to this group, and a source's callback
-    is not invoked when invoking its commands. In other words, this "flattens"
-    commands in many groups into this one group.
-
-    :param name: The name of the group command.
-    :param sources: A list of :class:`Group` objects to look up commands from.
-    :param kwargs: Other arguments passed to :class:`Group`.
-
-    .. versionchanged:: 8.2
-        This is a subclass of ``Group``. Commands are looked up first on this
-        group, then each of its sources.
-    """
-
     sources: list[Group]
 
     def __init__(
@@ -2186,43 +1324,39 @@ class CommandCollection(Group):
         **kwargs: t.Any,
     ) -> None:
         super().__init__(name, **kwargs)
-        #: The list of registered groups.
         self.sources = sources or []
 
     def add_source(self, group: Group) -> None:
-        """Add a group as a source of commands."""
         self.sources.append(group)
 
     def get_command(self, ctx: Context, cmd_name: str) -> Command | None:
-        rv = super().get_command(ctx, cmd_name)
+        found = super().get_command(ctx, cmd_name)
 
-        if rv is not None:
-            return rv
+        if found is not None:
+            return found
 
         for source in self.sources:
-            rv = source.get_command(ctx, cmd_name)
+            found = source.get_command(ctx, cmd_name)
 
-            if rv is not None:
+            if found is not None:
                 if self.chain:
-                    _check_nested_chain(self, cmd_name, rv)
+                    _check_nested_chain(self, cmd_name, found)
 
-                return rv
+                return found
 
         return None
 
     def list_commands(self, ctx: Context) -> list[str]:
-        rv: set[str] = set(super().list_commands(ctx))
+        names = set(super().list_commands(ctx))
 
         for source in self.sources:
-            rv.update(source.list_commands(ctx))
+            names.update(source.list_commands(ctx))
 
-        return sorted(rv)
+        return sorted(names)
 
 
 def _check_iter(value: cabc.Iterable[V]) -> cabc.Iterator[V]:
-    """Check if the value is iterable but not a string. Raises a type
-    error, or return an iterator over the value.
-    """
+    # A string is not accepted as a sequence of values.
     if isinstance(value, str):
         raise TypeError
 
@@ -2230,140 +1364,14 @@ def _check_iter(value: cabc.Iterable[V]) -> cabc.Iterator[V]:
 
 
 class Parameter(ABC):
-    r"""A parameter to a command comes in two versions: they are either
-    :class:`Option`\s or :class:`Argument`\s.  Other subclasses are currently
-    not supported by design as some of the internals for parsing are
-    intentionally not finalized.
-
-    Some settings are supported by both options and arguments.
-
-    Three distinct strings designate a parameter, each with its own audience:
-
-    ``decls``
-        What the developer passes to the constructor as ``param_decls``.
-    ``spec``
-        What the user reads in ``--help`` and types on the command line. See
-        :attr:`spec` and :meth:`get_help_spec`.
-    ``name``
-        What Click uses internally to identify the parameter and to pass its
-        value to the command callback. See :attr:`name`.
-
-    :param param_decls: the parameter declarations for this option or
-                        argument.  This is a list of flags or argument
-                        names.
-    :param type: the type that should be used.  Either a :class:`ParamType`
-                 or a Python type.  The latter is converted into the former
-                 automatically if supported.
-    :param required: controls if this is optional or not.
-    :param default: the default value if omitted.  This can also be a callable,
-                    in which case it's invoked when the default is needed
-                    without any arguments.
-    :param callback: A function to further process or validate the value
-        after type conversion. It is called as ``f(ctx, param, value)``
-        and must return the value. It is called for all sources,
-        including prompts.
-    :param nargs: the number of arguments to match.  If not ``1`` the return
-                  value is a tuple instead of single value.  The default for
-                  nargs is ``1`` (except if the type is a tuple, then it's
-                  the arity of the tuple). If ``nargs=-1``, all remaining
-                  parameters are collected.
-    :param metavar: how the value is represented in the help page.
-    :param expose_value: if this is `True` then the value is passed onwards
-                         to the command callback and stored on the context,
-                         otherwise it's skipped.
-    :param is_eager: eager values are processed before non eager ones.  This
-                     should not be set for arguments or it will inverse the
-                     order of processing.
-    :param envvar: environment variable(s) that are used to provide a default value for
-        this parameter. This can be a string or a sequence of strings. If a sequence is
-        given, only the first non-empty environment variable is used for the parameter.
-    :param shell_complete: A function that returns custom shell
-        completions. Used instead of the param's type completion if
-        given. Takes ``ctx, param, incomplete`` and must return a list
-        of :class:`~click.shell_completion.CompletionItem` or a list of
-        strings.
-    :param deprecated: If ``True`` or non-empty string, issues a message
-                        indicating that the argument is deprecated and highlights
-                        its deprecation in --help. The message can be customized
-                        by using a string as the value. A deprecated parameter
-                        cannot be required, a ValueError will be raised otherwise.
-    :param help: the help string. It is dedented and get a deprecated label if
-        appropriate.
-
-    .. versionchanged:: 8.5.1
-        New ``help`` parameter to replace the one from :class:`Option` and
-        :class:`Argument`.
-
-    .. versionchanged:: 8.2.0
-        Introduction of ``deprecated``.
-
-    .. versionchanged:: 8.2
-        Adding duplicate parameter names to a :class:`~click.core.Command` will
-        result in a ``UserWarning`` being shown.
-
-    .. versionchanged:: 8.2
-        Adding duplicate parameter names to a :class:`~click.core.Command` will
-        result in a ``UserWarning`` being shown.
-
-    .. versionchanged:: 8.0
-        ``process_value`` validates required parameters and bounded
-        ``nargs``, and invokes the parameter callback before returning
-        the value. This allows the callback to validate prompts.
-        ``full_process_value`` is removed.
-
-    .. versionchanged:: 8.0
-        ``autocompletion`` is renamed to ``shell_complete`` and has new
-        semantics described above. The old name is deprecated and will
-        be removed in 8.1, until then it will be wrapped to match the
-        new requirements.
-
-    .. versionchanged:: 8.0
-        For ``multiple=True, nargs>1``, the default must be a list of
-        tuples.
-
-    .. versionchanged:: 8.0
-        Setting a default is no longer required for ``nargs>1``, it will
-        default to ``None``. ``multiple=True`` or ``nargs=-1`` will
-        default to ``()``.
-
-    .. versionchanged:: 7.1
-        Empty environment variables are ignored rather than taking the
-        empty string value. This makes it possible for scripts to clear
-        variables if they can't unset them.
-
-    .. versionchanged:: 2.0
-        Changed signature for parameter callback to also be passed the
-        parameter. The old callback format will still work, but it will
-        raise a warning to give you a chance to migrate the code easier.
-    """
-
     param_type_name = "parameter"
 
+    # The key in Context.params and the callback's keyword argument.
     name: str
-    """What Click uses internally to identify the parameter, and the Python
-    argument name it passes to the command callback. Click derives it from the
-    declarations, lower cased and with dashes replaced by underscores. An
-    :class:`Option` takes the declaration with the longest prefix, so
-    ``"-t", "--times"`` names ``times``, while an :class:`Argument` takes its
-    single declaration.
-    """
+    # The spellings on the command line; for an argument its declaration.
     opts: list[str]
-    """Every command-line spelling that designates this parameter.
-
-    For an :class:`Option` these are the prefixed declarations the parser
-    matches, in declaration order: ``["-t", "--times"]``. :attr:`spec` is the
-    canonical one.
-
-    For an :class:`Argument` this holds the single declaration the developer
-    wrote, ``["filename"]``. The parser never reads it: it binds the value by
-    :attr:`name`. The string the user reads is :attr:`spec`, ``FILENAME``.
-    """
+    # The spellings that switch a boolean option off.
     secondary_opts: list[str]
-    """The spellings that set a boolean :class:`Option` to ``False``, taken from
-    the right side of a ``--color/--no-color`` declaration. Always empty for an
-    :class:`Argument`.
-    """
-    # `Parameter.type` is annotated in `__init__` to avoid confusing mypy
     required: bool
     callback: t.Callable[[Context, Parameter, t.Any], t.Any] | None
     nargs: int
@@ -2399,14 +1407,6 @@ class Parameter(ABC):
         param_decls: cabc.Sequence[str] | None = None,
         type: types.ParamType[t.Any] | t.Any | None = None,
         required: bool = False,
-        # XXX The default historically embed two concepts:
-        # - the declaration of a Parameter object carrying the default (handy to
-        #   arbitrage the default value of coupled Parameters sharing the same
-        #   self.name, like flag options),
-        # - and the actual value of the default.
-        # It is confusing and is the source of many issues. In the future, we might
-        # think of splitting it in two, not unlike Option.is_flag and Option.flag_value:
-        # we could have something like Parameter.is_default and Parameter.default_value.
         default: t.Any | t.Callable[[], t.Any] | None = UNSET,
         callback: t.Callable[[Context, Parameter, t.Any], t.Any] | None = None,
         nargs: int | None = None,
@@ -2426,14 +1426,10 @@ class Parameter(ABC):
             param_decls or (), expose_value
         )
         self.type: types.ParamType[t.Any] = types.convert_type(type, default)
+        composite = self.type.is_composite
 
-        # Default nargs to what the type tells us if we have that
-        # information available.
         if nargs is None:
-            if self.type.is_composite:
-                nargs = self.type.arity
-            else:
-                nargs = 1
+            nargs = self.type.arity if composite else 1
 
         self.required = required
         self.callback = callback
@@ -2441,10 +1437,7 @@ class Parameter(ABC):
         self.multiple = multiple
         self.expose_value = expose_value
         self.default = default
-        # Whether the user passed ``default`` explicitly to the constructor. Captured
-        # before any auto-derived default (like ``0`` for a ``count`` :class:`Option`)
-        # replaces the :data:`UNSET` sentinel, so it remains ``False`` when the default
-        # was inferred rather than chosen.
+        # Stays False for a default that a subclass derives later on.
         self._default_explicit = default is not UNSET
         self.is_eager = is_eager
         self.metavar = metavar
@@ -2456,45 +1449,30 @@ class Parameter(ABC):
             help = inspect.cleandoc(help)
 
         if deprecated:
-            label = _format_deprecated_label(deprecated)
-            help = f"{help} {label}" if help else label
+            help = _append_deprecated_label(help, deprecated)
 
         self.help = help
 
         if __debug__:
-            if self.type.is_composite and nargs != self.type.arity:
+            if composite and nargs != self.type.arity:
                 raise ValueError(
                     f"'nargs' must be {self.type.arity} (or None) for"
                     f" type {self.type!r}, but it was {nargs}."
                 )
 
             if required and deprecated:
+                kind = self.param_type_name
                 raise ValueError(
-                    f"The {self.param_type_name} '{self.spec}' "
+                    f"The {kind} '{self.spec}' "
                     "is deprecated and still required. A deprecated "
-                    f"{self.param_type_name} cannot be required."
+                    f"{kind} cannot be required."
                 )
 
     @staticmethod
     def _hide_unset(value: t.Any) -> t.Any:
-        """Present the internal :data:`UNSET` sentinel as ``None`` at a boundary that
-        exposes a parameter's value (introspection, prompts), keeping the sentinel an
-        implementation detail.
-        """
         return None if value is UNSET else value
 
     def to_info_dict(self) -> dict[str, t.Any]:
-        """Gather information that could be useful for a tool generating
-        user-facing documentation.
-
-        Use :meth:`click.Context.to_info_dict` to traverse the entire
-        CLI structure.
-
-        .. versionchanged:: 8.3.0
-            Returns ``None`` for the :attr:`default` if it was not set.
-
-        .. versionadded:: 8.0
-        """
         return {
             "name": self.name,
             "param_type_name": self.param_type_name,
@@ -2510,31 +1488,15 @@ class Parameter(ABC):
         }
 
     def __repr__(self) -> str:
-        return f"<{self.__class__.__name__} {self.name}>"
+        return f"<{type(self).__name__} {self.name}>"
 
     @abstractmethod
     def _parse_decls(
         self, decls: cabc.Sequence[str], expose_value: bool
-    ) -> tuple[str, list[str], list[str]]: ...
+    ) -> tuple[str, list[str], list[str]]:
+        """Returns the name, the opts and the secondary opts."""
 
     def _check_name_is_usable(self, name: str, decls: cabc.Sequence[str]) -> None:
-        """Warn about a name Click 9.0 will refuse.
-
-        A name is refused for one of two reasons, and never for both: it is not
-        an identifier (``0-file``), or it is a keyword (``from``).
-        ``str.isidentifier`` accepts a keyword, so ``--from`` names a parameter
-        ``from`` today. No callback can declare that, which leaves the value
-        reachable through ``**kwargs`` alone.
-
-        Soft keywords such as ``match`` and ``type`` are contextual and name a
-        parameter fine, so :func:`keyword.iskeyword` passes them.
-
-        Both imports are local because neither :mod:`keyword` nor
-        :mod:`warnings` is on the allow-list ``tests/test_imports.py`` holds
-        Click's import footprint to.
-
-        .. versionadded:: 8.6.0
-        """
         import keyword
 
         if keyword.iskeyword(name):
@@ -2556,14 +1518,8 @@ class Parameter(ABC):
 
     @property
     def spec(self) -> str:
-        """Returns how the user spells this parameter on the command line.
-
-        This is the declaration with the longest prefix, so an option declared
-        as ``"-t", "--times"`` returns ``--times``. Click derives :attr:`name`
-        from that same declaration, unless the developer passed an explicit
-        name. A parameter without declarations returns its :attr:`name`.
-
-        .. versionadded:: 8.6.0
+        """The spelling that stands for the parameter in messages: of the
+        opts, the first with the longest prefix.
         """
         if not self.opts:
             return self.name
@@ -2572,14 +1528,6 @@ class Parameter(ABC):
 
     @property
     def human_readable_name(self) -> str:
-        """Returns how the user spells this parameter on the command line.
-
-        .. deprecated:: 8.6.0
-            Will be removed in Click 9.0. Use :attr:`spec` instead. For an
-            option this returned the internal :attr:`name`, so the value
-            changes from ``times`` to ``--times``. Click no longer reads this
-            property, so an override in a subclass has no effect.
-        """
         import warnings
 
         warnings.warn(
@@ -2591,18 +1539,6 @@ class Parameter(ABC):
         return self.spec
 
     def get_help_spec(self, ctx: Context) -> str:
-        """Returns the left column of this parameter's help record.
-
-        This implementation returns :attr:`spec`. :class:`Option` returns every
-        spelling, plus the metavar when the option takes a value.
-        :class:`Argument` returns its metavar, which already carries the markers
-        for an optional, repeated or deprecated value.
-
-        Unlike ``get_help_record()``, the spec is produced even when the
-        parameter is left out of the help page, like a hidden option.
-
-        .. versionadded:: 8.6.0
-        """
         return self.spec
 
     def make_metavar(self, ctx: Context) -> str:
@@ -2614,10 +1550,7 @@ class Parameter(ABC):
         if metavar is None:
             metavar = self.type.name.upper()
 
-        if self.nargs != 1:
-            metavar += "..."
-
-        return metavar
+        return metavar if self.nargs == 1 else f"{metavar}..."
 
     @t.overload
     def get_default(
@@ -2632,35 +1565,13 @@ class Parameter(ABC):
     def get_default(
         self, ctx: Context, call: bool = True
     ) -> t.Any | t.Callable[[], t.Any] | None:
-        """Get the default for the parameter. Tries
-        :meth:`Context.lookup_default` first, then the local default.
-
-        :param ctx: Current context.
-        :param call: If the default is a callable, call it. Disable to
-            return the callable instead.
-
-        .. versionchanged:: 8.0.2
-            Type casting is no longer performed when getting a default.
-
-        .. versionchanged:: 8.0.1
-            Type casting can fail in resilient parsing mode. Invalid
-            defaults will not prevent showing help text.
-
-        .. versionchanged:: 8.0
-            Looks at ``ctx.default_map`` first.
-
-        .. versionchanged:: 8.0
-            Added the ``call`` parameter.
-        """
         value = ctx.lookup_default(self.name, call=False)
 
+        # A None the default map holds on purpose stands.
         if value is None and not ctx._default_map_has(self.name):
             value = self.default
 
-        if call and callable(value):
-            value = value()
-
-        return value
+        return value() if call and callable(value) else value
 
     @abstractmethod
     def add_to_parser(self, parser: _OptionParser, ctx: Context) -> None: ...
@@ -2668,333 +1579,194 @@ class Parameter(ABC):
     def consume_value(
         self, ctx: Context, opts: cabc.Mapping[str, t.Any]
     ) -> tuple[t.Any, ParameterSource]:
-        """Returns the parameter value produced by the parser.
-
-        If the parser did not produce a value from user input, the value is either
-        sourced from the environment variable, the default map, or the parameter's
-        default value. In that order of precedence.
-
-        If no value is found, an internal sentinel value is returned.
-
-        :meta private:
+        """The unconverted value, UNSET if there is none, and where it is
+        from: the command line, the environment, the default map or the
+        default, in that order.
         """
-        # Collect from the parse the value passed by the user to the CLI.
         value = opts.get(self.name, UNSET)
-        # If the value is set, it means it was sourced from the command line by the
-        # parser, otherwise it left unset by default.
-        source = (
-            ParameterSource.COMMANDLINE
-            if value is not UNSET
-            else ParameterSource.DEFAULT
-        )
 
-        if value is UNSET:
-            envvar_value = self.value_from_envvar(ctx)
-            if envvar_value is not None:
-                value = envvar_value
-                source = ParameterSource.ENVIRONMENT
+        if value is not UNSET:
+            return value, ParameterSource.COMMANDLINE
 
-        if value is UNSET:
-            default_map_value = ctx.lookup_default(self.name)
-            if default_map_value is not None or ctx._default_map_has(self.name):
-                value = default_map_value
-                source = ParameterSource.DEFAULT_MAP
+        value = self.value_from_envvar(ctx)
 
-                # A string from default_map must be split for multi-value
-                # parameters, matching value_from_envvar behavior.
-                if isinstance(value, str) and self.nargs != 1:
-                    value = self.type.split_envvar_value(value)
+        if value is not None:
+            return value, ParameterSource.ENVIRONMENT
 
-        if value is UNSET:
-            default_value = self.get_default(ctx)
-            if default_value is not UNSET:
-                value = default_value
-                source = ParameterSource.DEFAULT
+        value = ctx.lookup_default(self.name)
 
-        return value, source
+        if value is not None or ctx._default_map_has(self.name):
+            # A string is split for several values, like an envvar.
+            if isinstance(value, str) and self.nargs != 1:
+                value = self.type.split_envvar_value(value)
+
+            return value, ParameterSource.DEFAULT_MAP
+
+        return self.get_default(ctx), ParameterSource.DEFAULT
 
     def type_cast_value(self, ctx: Context, value: t.Any) -> t.Any:
-        """Convert and validate a value against the parameter's
-        :attr:`type`, :attr:`multiple`, and :attr:`nargs`.
-        """
         if value is None:
-            if self.multiple or self.nargs == -1:
-                return ()
-            else:
-                return value
+            return () if self.multiple or self.nargs == -1 else None
 
-        def check_iter(value: t.Any) -> cabc.Iterator[t.Any]:
+        def items(value: t.Any) -> cabc.Iterator[t.Any]:
+            # Only values passed in by hand can fail here: the parser
+            # always builds sequences.
             try:
                 return _check_iter(value)
             except TypeError:
-                # This should only happen when passing in args manually,
-                # the parser should construct an iterable when parsing
-                # the command line.
                 raise BadParameter(
                     _("Value must be an iterable."), ctx=ctx, param=self
                 ) from None
 
-        # Define the conversion function based on nargs and type.
-
-        if self.nargs == 1 or self.type.is_composite:
-
-            def convert(value: t.Any) -> t.Any:
+        def convert(value: t.Any) -> t.Any:
+            if self.nargs == 1 or self.type.is_composite:
                 return self.type(value, param=self, ctx=ctx)
 
-        elif self.nargs == -1:
+            values = tuple(items(value))
 
-            def convert(value: t.Any) -> t.Any:  # tuple[t.Any, ...]
-                return tuple(self.type(x, self, ctx) for x in check_iter(value))
+            if self.nargs != -1 and len(values) != self.nargs:
+                raise BadParameter(
+                    ngettext(
+                        "Takes {nargs} values but 1 was given.",
+                        "Takes {nargs} values but {len} were given.",
+                        len(values),
+                    ).format(nargs=self.nargs, len=len(values)),
+                    ctx=ctx,
+                    param=self,
+                )
 
-        else:  # nargs > 1
-
-            def convert(value: t.Any) -> t.Any:  # tuple[t.Any, ...]
-                value = tuple(check_iter(value))
-
-                if len(value) != self.nargs:
-                    raise BadParameter(
-                        ngettext(
-                            "Takes {nargs} values but 1 was given.",
-                            "Takes {nargs} values but {len} were given.",
-                            len(value),
-                        ).format(nargs=self.nargs, len=len(value)),
-                        ctx=ctx,
-                        param=self,
-                    )
-
-                return tuple(self.type(x, self, ctx) for x in value)
+            return tuple(self.type(item, self, ctx) for item in values)
 
         if self.multiple:
-            return tuple(convert(x) for x in check_iter(value))
+            return tuple(convert(item) for item in items(value))
 
         return convert(value)
 
     def value_is_missing(self, value: t.Any) -> bool:
-        """A value is considered missing if:
-
-        - it is :attr:`UNSET`,
-        - or if it is an empty sequence while the parameter is suppose to have
-          non-single value (i.e. :attr:`nargs` is not ``1`` or :attr:`multiple` is
-          set).
-
-        :meta private:
-        """
-        if value is UNSET:
-            return True
-
-        if (self.nargs != 1 or self.multiple) and value == ():
-            return True
-
-        return False
+        return value is UNSET or (
+            (self.nargs != 1 or self.multiple) and value == ()
+        )
 
     def process_value(self, ctx: Context, value: t.Any) -> t.Any:
-        """Process the value of this parameter:
-
-        1. Type cast the value using :meth:`type_cast_value`.
-        2. Check if the value is missing (see: :meth:`value_is_missing`), and raise
-           :exc:`MissingParameter` if it is required.
-        3. If a :attr:`callback` is set, call it to have the value replaced by the
-           result of the callback. If the value was not set, the callback receive
-           ``None``. This keep the legacy behavior as it was before the introduction of
-           the :attr:`UNSET` sentinel.
-
-        :meta private:
-        """
-        # shelter `type_cast_value` from ever seeing an `UNSET` value by handling the
-        # cases in which `UNSET` gets special treatment explicitly at this layer.
-        # Subclasses can override the public `type_cast_value`, so the internal sentinel
-        # must not reach it. A missing value skips the call rather than passing `None`,
-        # which `value_is_missing` would not detect.
-        if value is UNSET:
-            if self.multiple or self.nargs == -1:
-                value = ()
-        else:
+        # UNSET never reaches type_cast_value, which subclasses override.
+        if value is not UNSET:
             value = self.type_cast_value(ctx, value)
+        elif self.multiple or self.nargs == -1:
+            value = ()
 
         if self.required and self.value_is_missing(value):
             raise MissingParameter(ctx=ctx, param=self)
 
-        if self.callback is not None:
-            # Legacy case: UNSET is not exposed directly to the callback, but converted
-            # to None.
-            if value is UNSET:
-                value = None
+        if self.callback is None:
+            return value
 
-            # Search for parameters with UNSET values in the context.
-            unset_keys = {k: None for k, v in ctx.params.items() if v is UNSET}
-            # No UNSET values, call the callback as usual.
-            if not unset_keys:
-                value = self.callback(ctx, self, value)
+        # Callbacks never see UNSET: neither as their value nor in the
+        # values of the parameters processed before them.
+        if value is UNSET:
+            value = None
 
-            # Legacy case: provide a temporarily manipulated context to the callback to
-            # hide UNSET values as None.
-            else:
-                # Add another layer to the context stack to clearly hint that the
-                # context is temporarily modified.
-                with ctx:
-                    # Update the context parameters to replace UNSET with None.
-                    ctx.params.update(unset_keys)
-                    # Feed these fake context parameters to the callback.
-                    value = self.callback(ctx, self, value)
-                    # Restore the UNSET values in the context parameters.
-                    ctx.params.update(
-                        {
-                            k: UNSET
-                            for k in unset_keys
-                            # Only restore keys that are present and still None, in case
-                            # the callback modified other parameters.
-                            if k in ctx.params and ctx.params[k] is None
-                        }
-                    )
+        unset_names = [name for name, v in ctx.params.items() if v is UNSET]
+
+        if not unset_names:
+            return self.callback(ctx, self, value)
+
+        with ctx:
+            ctx.params.update(dict.fromkeys(unset_names))
+            value = self.callback(ctx, self, value)
+
+            # Put UNSET back, except where the callback changed the value.
+            for name in unset_names:
+                if name in ctx.params and ctx.params[name] is None:
+                    ctx.params[name] = UNSET
 
         return value
 
     def resolve_envvar_value(self, ctx: Context) -> str | None:
-        """Returns the value found in the environment variable(s) attached to this
-        parameter.
-
-        Environment variables values are `always returned as strings
-        <https://docs.python.org/3/library/os.html#os.environ>`_.
-
-        This method returns ``None`` if:
-
-        - the :attr:`envvar` property is not set on the :class:`Parameter`,
-        - the environment variable is not found in the environment,
-        - the variable is found in the environment but its value is empty (i.e. the
-          environment variable is present but has an empty string).
-
-        If :attr:`envvar` is setup with multiple environment variables,
-        then only the first non-empty value is returned.
-
-        .. caution::
-
-            The raw value extracted from the environment is not normalized and is
-            returned as-is. Any normalization or reconciliation is performed later by
-            the :class:`Parameter`'s :attr:`type`.
-
-        :meta private:
-        """
+        """The first non-empty value among the parameter's variables."""
         if not self.envvar:
             return None
 
-        if isinstance(self.envvar, str):
-            rv = os.environ.get(self.envvar)
+        names = [self.envvar] if isinstance(self.envvar, str) else self.envvar
 
-            if rv:
-                return rv
-        else:
-            for envvar in self.envvar:
-                rv = os.environ.get(envvar)
+        for name in names:
+            value = os.environ.get(name)
 
-                # Return the first non-empty value of the list of environment variables.
-                if rv:
-                    return rv
-                # Else, absence of value is interpreted as an environment variable that
-                # is not set, so proceed to the next one.
+            if value:
+                return value
 
         return None
 
     def value_from_envvar(self, ctx: Context) -> str | cabc.Sequence[str] | None:
-        """Process the raw environment variable string for this parameter.
+        value = self.resolve_envvar_value(ctx)
 
-        Returns the string as-is or splits it into a sequence of strings if the
-        parameter is expecting multiple values (i.e. its :attr:`nargs` property is set
-        to a value other than ``1``).
+        if value is not None and self.nargs != 1:
+            return self.type.split_envvar_value(value)
 
-        :meta private:
-        """
-        rv = self.resolve_envvar_value(ctx)
-
-        if rv is not None and self.nargs != 1:
-            return self.type.split_envvar_value(rv)
-
-        return rv
+        return value
 
     def handle_parse_result(
         self, ctx: Context, opts: cabc.Mapping[str, t.Any], args: list[str]
     ) -> tuple[t.Any, list[str]]:
-        """Process the value produced by the parser from user input.
-
-        Always process the value through the Parameter's :attr:`type`, wherever it
-        comes from.
-
-        If the parameter is deprecated, this method warn the user about it. But only if
-        the value has been explicitly set by the user (and as such, is not coming from
-        a default).
-
-        :meta private:
-        """
-        # Capture the slot's existing state before we mutate
-        # ``_parameter_source`` so the write decision below can compare our
-        # incoming source against the source of the option that already wrote
-        # the slot (if any).
-        existing_value = ctx.params.get(self.name, UNSET)
-        existing_source = ctx.get_parameter_source(self.name)
-        existing_default_explicit = ctx._param_default_explicit.get(self.name, False)
+        name = self.name
+        # What an earlier parameter of the same name left behind.
+        held_value = ctx.params.get(name, UNSET)
+        held_source = ctx.get_parameter_source(name)
+        held_explicit = ctx._param_default_explicit.get(name, False)
 
         with augment_usage_errors(ctx, param=self):
             value, source = self.consume_value(ctx, opts)
+            # Set before processing, for callbacks and types to read.
+            ctx.set_parameter_source(name, source)
 
-            # Record the source before processing so eager callbacks and type
-            # conversion can inspect it. Restored after arbitration if this
-            # option loses a feature-switch group.
-            ctx.set_parameter_source(self.name, source)
-
-            # Display a deprecation warning if necessary.
             if (
                 self.deprecated
                 and value is not UNSET
                 and source < ParameterSource.DEFAULT_MAP
             ):
-                message = _(
-                    "DeprecationWarning: The {param_type} {name!r} is deprecated."
-                    "{extra_message}"
-                ).format(
-                    param_type=self.param_type_name,
-                    name=self.spec,
-                    extra_message=_format_deprecated_suffix(self.deprecated),
+                _echo_deprecation(
+                    _(
+                        "DeprecationWarning: The {param_type} {name!r} is deprecated."
+                        "{extra_message}"
+                    ).format(
+                        param_type=self.param_type_name,
+                        name=self.spec,
+                        extra_message=_format_deprecated_suffix(self.deprecated),
+                    )
                 )
-                echo(style(message, fg="red"), err=True)
 
-            # Process the value through the parameter's type.
             try:
                 value = self.process_value(ctx, value)
             except Exception:
                 if not ctx.resilient_parsing:
                     raise
-                # In resilient parsing mode, we do not want to fail the command if the
-                # value is incompatible with the parameter type, so we reset the value
-                # to UNSET, which will be interpreted as a missing value.
+
+                # A value that cannot be processed counts as missing.
                 value = UNSET
 
-        # Arbitrate the slot when several parameters target the same variable name
-        # (feature-switch groups).
-        slot_empty = existing_value is UNSET
-        more_explicit = existing_source is not None and source < existing_source
-        same_source = existing_source is not None and source == existing_source
-        auto_would_downgrade_explicit = (
-            same_source
-            and source == ParameterSource.DEFAULT
-            and existing_default_explicit
-            and not self._default_explicit
-        )
-        is_winner = (
-            slot_empty
-            or more_explicit
-            or (same_source and not auto_would_downgrade_explicit)
-        )
+        # Parameters that share a name compete for it. The more explicit
+        # source wins. Of equal sources the later parameter wins, unless
+        # its default is derived and the earlier one's was given.
+        if held_value is UNSET:
+            wins = True
+        elif held_source is None:
+            wins = False
+        elif source != held_source:
+            wins = source < held_source
+        else:
+            wins = not (
+                source == ParameterSource.DEFAULT
+                and held_explicit
+                and not self._default_explicit
+            )
 
-        if is_winner:
+        if wins:
             if self.expose_value:
-                ctx.params[self.name] = value
-                ctx._param_default_explicit[self.name] = self._default_explicit
-        elif existing_source is not None:
-            # Lost arbitration; restore the winning option's source.
-            ctx.set_parameter_source(self.name, existing_source)
-        # else: ctx.params[self.name] was populated by code that bypassed
-        # handle_parse_result (from another option's callback for example). Keep
-        # the provisional source recorded before process_value so downstream
-        # lookups don't return ``None``.
+                ctx.params[name] = value
+                ctx._param_default_explicit[name] = self._default_explicit
+        elif held_source is not None:
+            ctx.set_parameter_source(name, held_source)
+        # Otherwise something other than a parameter wrote the value, such
+        # as a callback, and the source recorded above stays.
 
         return value, args
 
@@ -3005,111 +1777,23 @@ class Parameter(ABC):
         return []
 
     def get_error_hint(self, ctx: Context | None) -> str:
-        """Get a stringified version of the param for use in error messages to
-        indicate which param caused the error.
-
-        .. versionchanged:: 8.4.0
-            ``ctx`` can be ``None``.
-        """
-        hint_list = self.opts or [self.spec]
-        return " / ".join(f"'{x}'" for x in hint_list)
+        return " / ".join(f"'{opt}'" for opt in self.opts or [self.spec])
 
     def shell_complete(self, ctx: Context, incomplete: str) -> list[CompletionItem]:
-        """Return a list of completions for the incomplete value. If a
-        ``shell_complete`` function was given during init, it is used.
-        Otherwise, the :attr:`type`
-        :meth:`~click.types.ParamType[t.Any].shell_complete` function is used.
+        if self._custom_shell_complete is None:
+            return self.type.shell_complete(ctx, self, incomplete)
 
-        :param ctx: Invocation context for this command.
-        :param incomplete: Value being completed. May be empty.
+        results = self._custom_shell_complete(ctx, self, incomplete)
 
-        .. versionadded:: 8.0
-        """
-        if self._custom_shell_complete is not None:
-            results = self._custom_shell_complete(ctx, self, incomplete)
+        if results and isinstance(results[0], str):
+            from click.shell_completion import CompletionItem
 
-            if results and isinstance(results[0], str):
-                from click.shell_completion import CompletionItem
+            results = [CompletionItem(c) for c in results]
 
-                results = [CompletionItem(c) for c in results]
-
-            return t.cast("list[CompletionItem]", results)
-
-        return self.type.shell_complete(ctx, self, incomplete)
+        return t.cast("list[CompletionItem]", results)
 
 
 class Option(Parameter):
-    """Options are usually optional values on the command line and
-    have some extra features that arguments don't have.
-
-    All other parameters are passed onwards to the parameter constructor.
-
-    :param show_default: Show the default value for this option in its
-        help text. Values are not shown by default, unless
-        :attr:`Context.show_default` is ``True``. If this value is a
-        string, it shows that string in parentheses instead of the
-        actual value. This is particularly useful for dynamic options.
-        For single option boolean flags, the default remains hidden if
-        its value is ``False``.
-    :param show_envvar: Controls if an environment variable should be
-        shown on the help page and error messages.
-        Normally, environment variables are not shown.
-    :param prompt: If set to ``True`` or a non empty string then the
-        user will be prompted for input. If set to ``True`` the prompt
-        will be the option name capitalized. A deprecated option cannot be
-        prompted.
-    :param confirmation_prompt: Prompt a second time to confirm the
-        value if it was prompted for. Can be set to a string instead of
-        ``True`` to customize the message.
-    :param prompt_required: If set to ``False``, the user will be
-        prompted for input only when the option was specified as a flag
-        without a value.
-    :param hide_input: If this is ``True`` then the input on the prompt
-        will be hidden from the user. This is useful for password input.
-    :param is_flag: forces this option to act as a flag.  The default is
-                    auto detection.
-    :param flag_value: which value should be used for this flag if it's
-                       enabled.  This is set to a boolean automatically if
-                       the option string contains a slash to mark two options.
-    :param multiple: if this is set to `True` then the argument is accepted
-                     multiple times and recorded.  This is similar to ``nargs``
-                     in how it works but supports arbitrary number of
-                     arguments.
-    :param count: this flag makes an option increment an integer.
-    :param allow_from_autoenv: if this is enabled then the value of this
-                               parameter will be pulled from an environment
-                               variable in case a prefix is defined on the
-                               context.
-    :param help: the help string.
-    :param hidden: hide this option from help outputs.
-    :param attrs: Other command arguments described in :class:`Parameter`.
-
-    .. versionchanged:: 8.4.0
-        Non-basic ``flag_value`` types (not ``str``, ``int``, ``float``, or
-        ``bool``) are passed through unchanged instead of being stringified.
-        Previously, ``type=click.UNPROCESSED`` was required to preserve them.
-
-    .. versionchanged:: 8.2
-        ``envvar`` used with ``flag_value`` will always use the ``flag_value``,
-        previously it would use the value of the environment variable.
-
-    .. versionchanged:: 8.1
-        Help text indentation is cleaned here instead of only in the
-        ``@option`` decorator.
-
-    .. versionchanged:: 8.1
-        The ``show_default`` parameter overrides
-        ``Context.show_default``.
-
-    .. versionchanged:: 8.1
-        The default of a single option boolean flag is not shown if the
-        default value is ``False``.
-
-    .. versionchanged:: 8.0.1
-        ``type`` is detected from ``flag_value`` if given, for basic Python
-        types (``str``, ``int``, ``float``, ``bool``).
-    """
-
     param_type_name = "option"
 
     prompt: str | None
@@ -3117,13 +1801,12 @@ class Option(Parameter):
     prompt_required: bool
     hide_input: bool
     hidden: bool
-
+    # Whether the parser lets the option stand without a value.
     _flag_needs_value: bool
     is_flag: bool
     flag_value: t.Any
     type: types.ParamType[t.Any]
     default: t.Any | t.Callable[[], t.Any] | None
-
     count: bool
     allow_from_autoenv: bool
     show_default: bool | str | None
@@ -3160,42 +1843,44 @@ class Option(Parameter):
             **attrs,
         )
 
-        # Phase 1: prompt-related attributes. ``_infer_flag_kind`` reads ``self.prompt``
-        # and ``self.prompt_required`` so this must run first.
         if prompt is True:
             if not self.name:
                 raise TypeError("'name' is required with 'prompt=True'.")
 
-            prompt_text = self.name.replace("_", " ").capitalize()
-        elif prompt is False:
-            prompt_text = None
+            self.prompt = self.name.replace("_", " ").capitalize()
         else:
-            prompt_text = prompt
+            self.prompt = None if prompt is False else prompt
 
-        self.prompt = prompt_text
         self.confirmation_prompt = confirmation_prompt
         self.prompt_required = prompt_required
         self.hide_input = hide_input
         self.hidden = hidden
 
-        # Phase 2: flag-kind inference.
-        self.is_flag, self._flag_needs_value = self._infer_flag_kind(
-            is_flag, flag_value
-        )
+        # With an optional prompt the option can stand without a value.
+        value_optional = self.prompt is not None and not prompt_required
 
-        # Phase 3: type inference. Override the type set by :meth:`Parameter.__init__`
-        # when this option is a flag or a count.
-        self.type = self._pick_type(type, flag_value, count, self.is_flag)
+        if is_flag is None:
+            # A flag_value or a secondary name makes the option a flag.
+            is_flag = flag_value is not UNSET or (
+                not value_optional and bool(self.secondary_opts)
+            )
+        elif is_flag is False and not value_optional:
+            value_optional = flag_value is not UNSET or self.default is UNSET
 
-        # Phase 4: store the raw ``flag_value`` and ``count`` settings.
-        # ``self.flag_value`` and ``self.default`` deliberately keep the :data:`UNSET`
-        # sentinel when the user didn't pass them. Auto-derived values are resolved
-        # lazily in :meth:`_resolve_lazy_default` and :attr:`flag_activation_value`.
-        # Keeping the raw values means ``is UNSET`` reliably answers "did the user pass
-        # this?", and any future feature needing the same distinction can reuse it
-        # without reintroducing parallel "was it explicit?" tracking.
+        self.is_flag = bool(is_flag)
+        self._flag_needs_value = value_optional
+
+        if type is None:
+            if count:
+                self.type = types.IntRange(min=0)
+            elif self.is_flag:
+                self.type = self._flag_type(flag_value)
+
+        # flag_value and default keep UNSET when not given, so that it can
+        # be told later. flag_activation_value and get_default resolve it.
         self.flag_value = flag_value
         self.count = count
+
         if count and self.default is UNSET:
             self.default = 0
 
@@ -3204,283 +1889,186 @@ class Option(Parameter):
         self.show_choices = show_choices
         self.show_envvar = show_envvar
 
-        # Phase 5: validate. Raises on illegal kwarg combinations.
-        self._validate(prompt, deprecated)
+        if __debug__:
+            self._validate(prompt, deprecated)
 
-    @property
-    def is_bool_flag(self) -> bool:
-        """``True`` when this option is a flag with a boolean type.
-
-        Derived from :attr:`is_flag` and :attr:`type`; computed on access so it cannot
-        drift if a subclass replaces :attr:`type` after construction.
-        """
-        return self.is_flag and isinstance(self.type, types.BoolParamType)
-
-    @property
-    def flag_activation_value(self) -> t.Any:
-        """Value the function receives when this flag is activated on the command line.
-
-        Resolves a missing :attr:`flag_value` to ``True`` for actual flag options and
-        ``None`` otherwise. Used by the parser bridge (:meth:`add_to_parser`) and the
-        runtime (:meth:`consume_value`) so :attr:`flag_value` can keep the :data:`UNSET`
-        sentinel for "did the user pass one?" introspection.
-        """
-        if self.flag_value is UNSET:
-            return True if self.is_flag else None
-        return self.flag_value
-
-    def _infer_flag_kind(
-        self, is_flag: bool | None, flag_value: t.Any
-    ) -> tuple[bool, bool]:
-        """Resolve ``is_flag`` and the parser hint ``_flag_needs_value``.
-
-        Returns ``(is_flag, flag_needs_value)``, where ``_flag_needs_value`` tells the
-        parser that the value of this option can be omitted: the option then prompts for
-        a value if ``prompt`` is set, and otherwise uses its flag value. The parser uses
-        it to decide whether to treat the next CLI token as the option's value or as a
-        new option. If ``prompt`` is enabled with ``prompt_required=False``, it opens
-        the door for an interactive value, hence the initial condition.
-        """
-        needs_value = self.prompt is not None and not self.prompt_required
-
-        if is_flag is None:
-            # Implicitly a flag because flag_value was set.
-            if flag_value is not UNSET:
-                return True, needs_value
-            # Not a flag, but when used as a flag it shows a prompt.
-            if needs_value:
-                return False, needs_value
-            # Implicitly a flag because secondary options names were given.
-            if self.secondary_opts:
-                return True, needs_value
-            return False, needs_value
-
-        if is_flag is False and not needs_value:
-            # Explicit ``is_flag=False`` with a flag-like value/default still makes the
-            # option flag-shaped to the parser.
-            needs_value = flag_value is not UNSET or self.default is UNSET
-
-        return bool(is_flag), needs_value
-
-    def _pick_type(
-        self,
-        type_arg: t.Any,
-        flag_value: t.Any,
-        count: bool,
-        is_flag: bool,
-    ) -> types.ParamType[t.Any]:
-        """Pick the final :class:`ParamType` for this option.
-
-        :meth:`Parameter.__init__` already stored ``self.type`` from the explicit
-        ``type`` argument or from ``default``. This method either returns that as-is, or
-        overrides it for flag and count options (which are inferred from ``flag_value``
-        rather than ``default``).
-        """
-        if type_arg is not None:
-            return self.type
-
-        if count:
-            return types.IntRange(min=0)
-
-        if not is_flag:
-            return self.type
-
-        # A flag without a flag_value is a boolean flag.
+    @staticmethod
+    def _flag_type(flag_value: t.Any) -> types.ParamType[t.Any]:
         if flag_value is UNSET or isinstance(flag_value, bool):
             return types.BoolParamType()
 
         guessed: types.ParamType[t.Any] = types.convert_type(None, flag_value)
+
+        # A flag_value of no basic type is an object of the program's, not
+        # input: it is passed through instead of being made a string.
         if (
             isinstance(guessed, types.StringParamType)
             and not isinstance(flag_value, str)
             and flag_value is not None
         ):
-            # The flag_value type couldn't be auto-detected (not str, int, float, or
-            # bool). Since flag_value is a programmer-provided Python object, not CLI
-            # input, pass it through unchanged instead of stringifying it.
             return types.UNPROCESSED
+
         return guessed
 
+    @property
+    def is_bool_flag(self) -> bool:
+        return self.is_flag and isinstance(self.type, types.BoolParamType)
+
+    @property
+    def flag_activation_value(self) -> t.Any:
+        """What giving the option as a flag stores."""
+        if self.flag_value is not UNSET:
+            return self.flag_value
+
+        return True if self.is_flag else None
+
     def _resolve_lazy_default(self, value: t.Any) -> t.Any:
-        """Apply lazy auto-derivations to a default-style value.
+        if not self.is_flag:
+            return value
 
-        Shared between :meth:`get_default` (the runtime path) and :meth:`to_info_dict`
-        (the introspection path) so the two views cannot drift apart. Callables are
-        *not* invoked here: that is :meth:`get_default`'s responsibility. Rules:
-
-        * ``UNSET`` resolves to ``False`` for a non-required boolean flag, and to ``()``
-          for a non-required, non-prompted multi flag.
-        * ``True`` resolves to :attr:`flag_value` for a non-boolean flag (the "activate
-          this flag by default" shorthand). Boolean flags keep ``True`` as a literal.
-        """
-        if value is UNSET and self.is_flag:
+        if value is UNSET:
             if self.multiple and not self.required and not self.prompt:
                 return ()
+
             if self.is_bool_flag and not self.required:
                 return False
-        if value is True and self.is_flag and not self.is_bool_flag:
-            # Use ``flag_activation_value`` so an unset ``flag_value`` resolves to
-            # ``True`` (the bool-flag activation value) rather than leaking the
-            # :data:`UNSET` sentinel.
+
+        # default=True on a flag with a value stands for that value.
+        if value is True and not self.is_bool_flag:
             return self.flag_activation_value
+
         return value
 
     def _validate(self, prompt: bool | str, deprecated: bool | str) -> None:
-        """Raise :class:`TypeError` / :class:`ValueError` on illegal kwarg combinations.
-
-        Called once, after every other attribute has been assigned, so each check can
-        read the final state.
-        """
-        if not __debug__:
-            return
         if deprecated and prompt:
             raise ValueError("`deprecated` options cannot use `prompt`.")
+
         if self.nargs == -1:
             raise TypeError("nargs=-1 is not supported for options.")
-        if not self.is_bool_flag and self.secondary_opts:
+
+        if self.is_bool_flag:
+            if self.hide_input and self.prompt is not None:
+                raise TypeError(
+                    "'prompt' with 'hide_input' is not valid for boolean flag."
+                )
+        elif self.secondary_opts:
             raise TypeError("Secondary flag is not valid for non-boolean flag.")
-        if self.is_bool_flag and self.hide_input and self.prompt is not None:
-            raise TypeError("'prompt' with 'hide_input' is not valid for boolean flag.")
+
         if self.count:
             if self.multiple:
                 raise TypeError("'count' is not valid with 'multiple'.")
+
             if self.is_flag:
                 raise TypeError("'count' is not valid with 'is_flag'.")
 
     def to_info_dict(self) -> dict[str, t.Any]:
-        """
-        .. versionchanged:: 8.5.0
-            ``default`` and ``flag_value`` reflect the auto-derived values (``False``
-            for unset boolean-flag defaults, ``True`` for unset boolean-flag activation
-            values, etc.) when no explicit value was passed, matching what the function
-            would receive at call time.
-
-        .. versionchanged:: 8.3.0
-            Returns ``None`` for the :attr:`flag_value` if it was not set.
-        """
-        info_dict = super().to_info_dict()
-        info_dict.update(
-            default=self._hide_unset(self._resolve_lazy_default(self.default)),
-            prompt=self.prompt,
-            is_flag=self.is_flag,
-            flag_value=self.flag_activation_value,
-            count=self.count,
-            hidden=self.hidden,
-        )
-        return info_dict
+        return {
+            **super().to_info_dict(),
+            "default": self._hide_unset(self._resolve_lazy_default(self.default)),
+            "prompt": self.prompt,
+            "is_flag": self.is_flag,
+            "flag_value": self.flag_activation_value,
+            "count": self.count,
+            "hidden": self.hidden,
+        }
 
     def get_default(
         self, ctx: Context, call: bool = True
     ) -> t.Any | t.Callable[[], t.Any] | None:
-        """Return the default value for this option.
+        stored = super().get_default(ctx, call=False)
+        value = self._resolve_lazy_default(stored)
 
-        Several auto-derived defaults are resolved lazily here rather than eagerly in
-        :meth:`__init__`. This keeps :attr:`default` raw at construction time, so
-        ``self.default is UNSET`` reliably answers "did the user pass a default?" for
-        anything that needs to distinguish "absent" from a chosen value. The resolution
-        rules live in :meth:`_resolve_lazy_default`.
-
-        .. versionchanged:: 8.5.0
-            ``UNSET`` defaults for boolean and multi flags are now resolved here instead
-            of being coerced in :meth:`__init__`. Reading :attr:`default` directly
-            returns the user-supplied value (or ``UNSET`` if none was passed) rather
-            than the auto-derived one.
-
-        .. versionchanged:: 8.3.3
-            ``default=True`` is no longer substituted with ``flag_value`` for boolean
-            flags, fixing negative boolean flags like
-            ``flag_value=False, default=True``.
-        """
-        raw = super().get_default(ctx, call=False)
-        value = self._resolve_lazy_default(raw)
-        # Only invoke the value as a callable when the lazy resolver passed it through
-        # unchanged. If the resolver substituted ``True`` -> :attr:`flag_value`, the
-        # result is the programmer-supplied ``flag_value`` (often a class or enum),
-        # which must NOT be instantiated here.
-        if value is raw and call and callable(value):
+        # A flag_value that took the place of True is never called: it
+        # is often a class.
+        if value is stored and call and callable(value):
             value = value()
+
         return value
 
     def get_error_hint(self, ctx: Context | None) -> str:
-        result = super().get_error_hint(ctx)
+        hint = super().get_error_hint(ctx)
+
         if self.show_envvar and self.envvar:
-            envvars = [self.envvar] if isinstance(self.envvar, str) else self.envvar
-            # An environment variable is allowed to feature a space or a comma on all
-            # platforms, hence the quotes around each.
-            var_str = ", ".join(f"'{var}'" for var in envvars)
-            result += f" (env var: {var_str})"
-        return result
+            names = [self.envvar] if isinstance(self.envvar, str) else self.envvar
+            # Quoted, as a variable's name may hold a space or a comma.
+            quoted = ", ".join(f"'{name}'" for name in names)
+            hint += f" (env var: {quoted})"
+
+        return hint
 
     def _check_name_is_normalized(self, name: str, decls: cabc.Sequence[str]) -> None:
-        """Warn about an explicit name Click 9.0 will spell differently.
+        lowered = name.lower()
 
-        .. versionadded:: 8.6.0
-        """
-        normalized = name.lower()
+        if lowered != name:
+            import warnings
 
-        if normalized == name:
-            return
-
-        import warnings
-
-        warnings.warn(
-            f"Option {list(decls)!r} uses {name!r} as its name. Click 9.0"
-            f" lower cases an explicit name like any other declaration, naming"
-            f" {normalized!r} instead.",
-            DeprecationWarning,
-            stacklevel=_outside_click_stacklevel(),
-        )
+            warnings.warn(
+                f"Option {list(decls)!r} uses {name!r} as its name. Click 9.0"
+                f" lower cases an explicit name like any other declaration, naming"
+                f" {lowered!r} instead.",
+                DeprecationWarning,
+                stacklevel=_outside_click_stacklevel(),
+            )
 
     def _parse_decls(
         self, decls: cabc.Sequence[str], expose_value: bool
     ) -> tuple[str, list[str], list[str]]:
-        opts = []
-        secondary_opts = []
-        name = None
+        opts: list[str] = []
+        secondary_opts: list[str] = []
         explicit_name = None
-        possible_names = []
+        # (prefix, name) of each primary spelling.
+        candidates = []
 
         for decl in decls:
             if decl.isidentifier():
-                if name is not None:
-                    raise TypeError(_("Name '{name}' defined twice").format(name=name))
-                name = explicit_name = decl
-            else:
-                split_char = ";" if decl[:1] == "/" else "/"
-                if split_char in decl:
-                    first, second = decl.split(split_char, 1)
-                    first = first.rstrip()
-                    if first:
-                        possible_names.append(_split_opt(first))
-                        opts.append(first)
-                    second = second.lstrip()
-                    if second:
-                        secondary_opts.append(second.lstrip())
-                    if first == second:
-                        raise ValueError(
-                            _(
-                                "Boolean option {decl!r} cannot use the"
-                                " same flag for true/false."
-                            ).format(decl=decl)
-                        )
-                else:
-                    possible_names.append(_split_opt(decl))
-                    opts.append(decl)
+                if explicit_name is not None:
+                    raise TypeError(
+                        _("Name '{name}' defined twice").format(name=explicit_name)
+                    )
 
-        if name is None and possible_names:
-            possible_names.sort(key=lambda x: -len(x[0]))  # group long options first
-            name = possible_names[0][1].replace("-", "_").lower()
+                explicit_name = decl
+                continue
+
+            # "--on/--off"; ";" separates where "/" is the prefix.
+            on, separator, off = decl.partition(";" if decl[:1] == "/" else "/")
+            on = on.rstrip() if separator else on
+
+            if on or not separator:
+                candidates.append(_split_opt(on))
+                opts.append(on)
+
+            if separator:
+                off = off.lstrip()
+
+                if off:
+                    secondary_opts.append(off)
+
+                if on == off:
+                    raise ValueError(
+                        _(
+                            "Boolean option {decl!r} cannot use the"
+                            " same flag for true/false."
+                        ).format(decl=decl)
+                    )
+
+        name = explicit_name
+
+        if name is None and candidates:
+            # The first of the spellings with the longest prefix.
+            longest = max(candidates, key=lambda candidate: len(candidate[0]))
+            name = longest[1].replace("-", "_").lower()
 
         if name is None or not name.isidentifier():
-            if not expose_value:
-                self._check_name_is_usable(name or "", decls)
-                return "", opts, secondary_opts
+            if expose_value:
+                raise TypeError(
+                    _(
+                        "Could not determine name for option with declarations"
+                        " {decls!r}"
+                    ).format(decls=decls)
+                )
 
-            raise TypeError(
-                _(
-                    "Could not determine name for option with declarations {decls!r}"
-                ).format(decls=decls)
-            )
+            self._check_name_is_usable(name or "", decls)
+            return "", opts, secondary_opts
 
         if not opts and not secondary_opts:
             raise TypeError(
@@ -3495,43 +2083,12 @@ class Option(Parameter):
             self._check_name_is_normalized(explicit_name, decls)
 
         self._check_name_is_usable(name, decls)
-
         return name, opts, secondary_opts
 
     def add_to_parser(self, parser: _OptionParser, ctx: Context) -> None:
-        if self.multiple:
-            action = "append"
-        elif self.count:
-            action = "count"
-        else:
-            action = "store"
+        action = "append" if self.multiple else "count" if self.count else "store"
 
-        if self.is_flag:
-            action = f"{action}_const"
-
-            if self.is_bool_flag and self.secondary_opts:
-                parser.add_option(
-                    obj=self, opts=self.opts, dest=self.name, action=action, const=True
-                )
-                parser.add_option(
-                    obj=self,
-                    opts=self.secondary_opts,
-                    dest=self.name,
-                    action=action,
-                    const=False,
-                )
-            else:
-                parser.add_option(
-                    obj=self,
-                    opts=self.opts,
-                    dest=self.name,
-                    action=action,
-                    # ``flag_activation_value`` resolves UNSET to the right parser-store
-                    # constant (``True`` for bool flags) so the raw :attr:`flag_value`
-                    # can keep the sentinel.
-                    const=self.flag_activation_value,
-                )
-        else:
+        if not self.is_flag:
             parser.add_option(
                 obj=self,
                 opts=self.opts,
@@ -3539,140 +2096,135 @@ class Option(Parameter):
                 action=action,
                 nargs=self.nargs,
             )
+            return
+
+        action += "_const"
+
+        if self.is_bool_flag and self.secondary_opts:
+            switches = [(self.opts, True), (self.secondary_opts, False)]
+        else:
+            switches = [(self.opts, self.flag_activation_value)]
+
+        for opts, const in switches:
+            parser.add_option(
+                obj=self, opts=opts, dest=self.name, action=action, const=const
+            )
 
     def get_help_spec(self, ctx: Context) -> str:
-        """Returns the left column of the option's help record: its spellings
-        and metavar, like ``-v, --verbose`` or ``-c, --config TEXT``.
+        takes_value = not self.is_flag and not self.count
+        parts = []
+        slash_prefix = False
 
-        Unlike :meth:`get_help_record`, the spec is produced even when the
-        option is :attr:`hidden`.
-
-        .. versionadded:: 8.5.1
-        """
-        any_prefix_is_slash = False
-
-        def _write_opts(opts: cabc.Sequence[str]) -> str:
-            nonlocal any_prefix_is_slash
-
-            rv, any_slashes = join_options(opts)
-
-            if any_slashes:
-                any_prefix_is_slash = True
-
-            if not self.is_flag and not self.count:
-                rv += f" {self.make_metavar(ctx=ctx)}"
-
-            return rv
-
-        rv = [_write_opts(self.opts)]
+        groups = [self.opts]
 
         if self.secondary_opts:
-            rv.append(_write_opts(self.secondary_opts))
+            groups.append(self.secondary_opts)
 
-        return ("; " if any_prefix_is_slash else " / ").join(rv)
+        for opts in groups:
+            joined, any_slashes = join_options(opts)
+            slash_prefix = slash_prefix or any_slashes
+
+            if takes_value:
+                joined += f" {self.make_metavar(ctx=ctx)}"
+
+            parts.append(joined)
+
+        # "/" cannot separate spellings that use it as their prefix.
+        return ("; " if slash_prefix else " / ").join(parts)
 
     def get_help_record(self, ctx: Context) -> tuple[str, str] | None:
         if self.hidden:
             return None
 
+        extra = self.get_help_extra(ctx)
+        notes = []
+
+        if "envvars" in extra:
+            notes.append(_("env var: {var}").format(var=", ".join(extra["envvars"])))
+
+        if "default" in extra:
+            notes.append(_("default: {default}").format(default=extra["default"]))
+
+        if "range" in extra:
+            notes.append(extra["range"])
+
+        if "required" in extra:
+            notes.append(_(extra["required"]))
+
         help = self.help or ""
 
-        extra = self.get_help_extra(ctx)
-        extra_items = []
-        if "envvars" in extra:
-            extra_items.append(
-                _("env var: {var}").format(var=", ".join(extra["envvars"]))
-            )
-        if "default" in extra:
-            extra_items.append(_("default: {default}").format(default=extra["default"]))
-        if "range" in extra:
-            extra_items.append(extra["range"])
-        if "required" in extra:
-            extra_items.append(_(extra["required"]))
-
-        if extra_items:
-            extra_str = "; ".join(extra_items)
-            help = f"{help}  [{extra_str}]" if help else f"[{extra_str}]"
+        if notes:
+            bracketed = f"[{'; '.join(notes)}]"
+            help = f"{help}  {bracketed}" if help else bracketed
 
         return self.get_help_spec(ctx), help
+
+    def _auto_envvar(self, ctx: Context) -> str | None:
+        if self.allow_from_autoenv and ctx.auto_envvar_prefix is not None and self.name:
+            return f"{ctx.auto_envvar_prefix}_{self.name.upper()}"
+
+        return None
 
     def get_help_extra(self, ctx: Context) -> types.OptionHelpExtra:
         extra: types.OptionHelpExtra = {}
 
         if self.show_envvar:
-            envvar = self.envvar
-
-            if not envvar and (
-                self.allow_from_autoenv
-                and ctx.auto_envvar_prefix is not None
-                and self.name
-            ):
-                envvar = f"{ctx.auto_envvar_prefix}_{self.name.upper()}"
+            envvar = self.envvar or self._auto_envvar(ctx)
 
             if envvar:
-                if isinstance(envvar, str):
-                    extra["envvars"] = (envvar,)
-                else:
-                    extra["envvars"] = tuple(str(d) for d in envvar)
+                extra["envvars"] = (
+                    (envvar,) if isinstance(envvar, str) else tuple(map(str, envvar))
+                )
 
-        # Temporarily enable resilient parsing to avoid type casting
-        # failing for the default. Might be possible to extend this to
-        # help formatting in general.
+        # Resilient parsing keeps a default that cannot be converted from
+        # failing the help page.
         resilient = ctx.resilient_parsing
         ctx.resilient_parsing = True
 
         try:
-            default_value = self.get_default(ctx, call=False)
+            default = self.get_default(ctx, call=False)
         finally:
             ctx.resilient_parsing = resilient
 
-        show_default = False
-        show_default_is_str = False
+        shown = ""
 
-        if self.show_default is not None:
-            if isinstance(self.show_default, str):
-                show_default_is_str = show_default = True
+        if isinstance(self.show_default, str):
+            shown = f"({self.show_default})"
+        elif (
+            ctx.show_default if self.show_default is None else self.show_default
+        ) and default not in (None, UNSET):
+            if isinstance(default, (list, tuple)):
+                shown = ", ".join(map(str, default))
+            elif isinstance(default, enum.Enum):
+                shown = default.name
+            elif inspect.isfunction(default):
+                shown = _("(dynamic)")
+            elif self.is_bool_flag:
+                # An on/off pair shows the name of the default spelling,
+                # a lone flag only shows a default that is on.
+                if self.secondary_opts:
+                    spellings = self.opts if default else self.secondary_opts
+                    shown = _split_opt(spellings[0])[1]
+                elif default:
+                    shown = str(default)
+            elif isinstance(default, str) and default == "":
+                shown = '""'
             else:
-                show_default = self.show_default
-        elif ctx.show_default is not None:
-            show_default = ctx.show_default
+                shown = str(default)
 
-        if show_default_is_str or (
-            show_default and (default_value not in (None, UNSET))
+        if shown:
+            extra["default"] = shown
+
+        number_type = self.type
+
+        if isinstance(number_type, types._NumberRangeBase) and not (
+            # The range that count gives itself says nothing.
+            self.count and number_type.min == 0 and number_type.max is None
         ):
-            if show_default_is_str:
-                default_string = f"({self.show_default})"
-            elif isinstance(default_value, (list, tuple)):
-                default_string = ", ".join(str(d) for d in default_value)
-            elif isinstance(default_value, enum.Enum):
-                default_string = default_value.name
-            elif inspect.isfunction(default_value):
-                default_string = _("(dynamic)")
-            elif self.is_bool_flag and self.secondary_opts:
-                # For boolean flags that have distinct True/False opts,
-                # use the opt without prefix instead of the value.
-                default_string = _split_opt(
-                    (self.opts if default_value else self.secondary_opts)[0]
-                )[1]
-            elif self.is_bool_flag and not self.secondary_opts and not default_value:
-                default_string = ""
-            elif isinstance(default_value, str) and default_value == "":
-                default_string = '""'
-            else:
-                default_string = str(default_value)
+            described = number_type._describe_range()
 
-            if default_string:
-                extra["default"] = default_string
-
-        if (
-            isinstance(self.type, types._NumberRangeBase)
-            # skip count with default range type
-            and not (self.count and self.type.min == 0 and self.type.max is None)
-        ):
-            range_str = self.type._describe_range()
-
-            if range_str:
-                extra["range"] = range_str
+            if described:
+                extra["range"] = described
 
         if self.required:
             extra["required"] = "required"
@@ -3680,45 +2232,26 @@ class Option(Parameter):
         return extra
 
     def prompt_for_value(self, ctx: Context) -> t.Any:
-        """This is an alternative flow that can be activated in the full
-        value processing if a value does not exist.  It will prompt the
-        user until a valid value exists and then returns the processed
-        value as result.
-        """
         assert self.prompt is not None
 
-        # Calculate the default before prompting anything to lock in the value before
-        # attempting any user interaction.
+        # The default is fixed before the user is asked anything.
         default = self.get_default(ctx)
 
-        # A boolean flag can use a simplified [y/n] confirmation prompt.
         if self.is_bool_flag:
-            # If we have no boolean default, we force the user to explicitly provide
-            # one.
-            if default in (UNSET, None):
-                default = None
-            # Nothing prevent you to declare an option that is simultaneously:
-            # 1) auto-detected as a boolean flag,
-            # 2) allowed to prompt, and
-            # 3) still declare a non-boolean default.
-            # This forced casting into a boolean is necessary to align any non-boolean
-            # default to the prompt, which is going to be a [y/n]-style confirmation
-            # because the option is still a boolean flag. That way, instead of [y/n], we
-            # get [Y/n] or [y/N] depending on the truthy value of the default.
-            else:
-                default = bool(default)
-            return confirm(self.prompt, default)
+            # A yes/no question: without a default the user has to answer,
+            # and any other default counts by its truth.
+            return confirm(
+                self.prompt, None if default in (UNSET, None) else bool(default)
+            )
 
-        # If show_default is given, provide this to `prompt` as well,
-        # otherwise we use `prompt`'s default behavior
         prompt_kwargs: t.Any = {}
+
         if self.show_default is not None:
             prompt_kwargs["show_default"] = self.show_default
 
         return prompt(
             self.prompt,
-            # Use ``None`` to inform the prompt() function to reiterate until a valid
-            # value is provided by the user if we have no default.
+            # Without a default the prompt repeats until it has a value.
             default=self._hide_unset(default),
             type=self.type,
             hide_input=self.hide_input,
@@ -3729,161 +2262,94 @@ class Option(Parameter):
         )
 
     def resolve_envvar_value(self, ctx: Context) -> str | None:
-        """:class:`Option` resolves its environment variable the same way as
-        :func:`Parameter.resolve_envvar_value`, but it also supports
-        :attr:`Context.auto_envvar_prefix`. If we could not find an environment from
-        the :attr:`envvar` property, we fallback on :attr:`Context.auto_envvar_prefix`
-        to build dynamiccaly the environment variable name using the
-        :python:`{ctx.auto_envvar_prefix}_{self.name.upper()}` template.
+        value = super().resolve_envvar_value(ctx)
 
-        :meta private:
-        """
-        rv = super().resolve_envvar_value(ctx)
+        if value is None:
+            auto = self._auto_envvar(ctx)
 
-        if rv is not None:
-            return rv
+            if auto is not None:
+                value = os.environ.get(auto) or None
 
-        if self.allow_from_autoenv and ctx.auto_envvar_prefix is not None and self.name:
-            envvar = f"{ctx.auto_envvar_prefix}_{self.name.upper()}"
-            rv = os.environ.get(envvar)
-
-            if rv:
-                return rv
-
-        return None
+        return value
 
     def value_from_envvar(self, ctx: Context) -> t.Any:
-        """For :class:`Option`, this method processes the raw environment variable
-        string the same way as :func:`Parameter.value_from_envvar` does.
+        value = self.resolve_envvar_value(ctx)
 
-        But in the case of non-boolean flags, the value is analyzed to determine if the
-        flag is activated or not, and returns a boolean of its activation, or the
-        :attr:`flag_value` if the latter is set.
-
-        This method also takes care of repeated options (i.e. options with
-        :attr:`multiple` set to ``True``).
-
-        :meta private:
-        """
-        rv = self.resolve_envvar_value(ctx)
-
-        # Absent environment variable or an empty string is interpreted as unset.
-        if rv is None:
+        if value is None:
             return None
 
-        # Non-boolean flags are more liberal in what they accept. But a flag being a
-        # flag, its envvar value still needs to be analyzed to determine if the flag is
-        # activated or not.
         if self.is_flag and not self.is_bool_flag:
-            # An exact match against ``flag_value`` (a non-bool flag always has one
-            # explicitly set) returns it directly. Otherwise the value is analyzed as a
-            # boolean: a truthy reading activates the flag and the function receives
-            # ``flag_value``; a falsy reading produces ``False``; an unrecognized
-            # reading falls through as ``None``. Folding the substitution here means
-            # :meth:`consume_value` no longer has to repeat it in a source-checked
-            # branch.
-            if rv == self.flag_value:
+            # The variable may hold the flag's own value, or say as a
+            # boolean whether the flag is given. Anything else is ignored.
+            if value == self.flag_value:
                 return self.flag_value
-            parsed = types.BoolParamType.str_to_bool(rv)
-            if parsed is None:
+
+            given = types.BoolParamType.str_to_bool(value)
+
+            if given is None:
                 return None
-            return self.flag_value if parsed else False
 
-        # Split the envvar value if it is allowed to be repeated.
-        value_depth = (self.nargs != 1) + bool(self.multiple)
-        if value_depth > 0:
-            multi_rv = self.type.split_envvar_value(rv)
-            if self.multiple and self.nargs != 1:
-                multi_rv = batch(multi_rv, self.nargs)  # type: ignore[assignment]
+            return self.flag_value if given else False
 
-            return multi_rv
+        if self.nargs == 1 and not self.multiple:
+            return value
 
-        return rv
+        values = self.type.split_envvar_value(value)
+
+        if self.multiple and self.nargs != 1:
+            return batch(values, self.nargs)
+
+        return values
 
     def consume_value(
         self, ctx: Context, opts: cabc.Mapping[str, Parameter]
     ) -> tuple[t.Any, ParameterSource]:
-        """For :class:`Option`, the value can be collected from an interactive prompt
-        if the option is a flag that needs a value (and the :attr:`prompt` property is
-        set).
-
-        Additionally, this method handles flag option that are activated without a
-        value, in which case the :attr:`flag_value` is returned.
-
-        :meta private:
-        """
         value, source = super().consume_value(ctx, opts)
+        can_prompt = self.prompt is not None and not ctx.resilient_parsing
+        from_user = source < ParameterSource.DEFAULT_MAP
 
-        # The parser emits a sentinel when a flag is allowed to be used without a value.
-        # Resolve it to a prompt or to the activation value depending on the option's
-        # configuration.
         if value is FLAG_NEEDS_VALUE:
-            # If the option allows for a prompt, start an interaction with the user.
-            if self.prompt is not None and not ctx.resilient_parsing:
-                value = self.prompt_for_value(ctx)
-                source = ParameterSource.PROMPT
-            # Else the flag takes its activation value (resolves UNSET).
-            else:
-                value = self.flag_activation_value
-                source = ParameterSource.COMMANDLINE
+            # Given without a value: ask for it, or take the flag's.
+            if can_prompt:
+                return self.prompt_for_value(ctx), ParameterSource.PROMPT
 
-        # Re-interpret a multiple option that the parser sent through as a list still
-        # containing the FLAG_NEEDS_VALUE sentinel, replacing each occurrence with the
-        # activation value.
-        elif (
+            return self.flag_activation_value, ParameterSource.COMMANDLINE
+
+        if (
             self.multiple
             and value is not UNSET
             and isinstance(value, cabc.Iterable)
-            and source < ParameterSource.DEFAULT_MAP
+            and from_user
             and any(v is FLAG_NEEDS_VALUE for v in value)
         ):
+            # The same for the occurrences of an option given repeatedly.
             value = [
                 self.flag_activation_value if v is FLAG_NEEDS_VALUE else v
                 for v in value
             ]
-            source = ParameterSource.COMMANDLINE
+            return value, ParameterSource.COMMANDLINE
 
-        # The value wasn't set, or used the param's default, prompt for one to the user
-        # if prompting is enabled.
-        elif (
-            (value is UNSET or source >= ParameterSource.DEFAULT_MAP)
-            and self.prompt is not None
+        if (
+            (value is UNSET or not from_user)
+            and can_prompt
             and (self.required or self.prompt_required)
-            and not ctx.resilient_parsing
         ):
-            value = self.prompt_for_value(ctx)
-            source = ParameterSource.PROMPT
+            return self.prompt_for_value(ctx), ParameterSource.PROMPT
 
         return value, source
 
     def process_value(self, ctx: Context, value: t.Any) -> t.Any:
-        # process_value has to be overridden on Options in order to capture
-        # `value == UNSET` cases before `type_cast_value()` gets called.
-        if self.is_flag and not self.required and self.is_bool_flag and value is UNSET:
-            value = False
-
+        # A boolean flag that is not given is False, without conversion.
+        if value is UNSET and self.is_bool_flag and not self.required:
             if self.callback is not None:
-                value = self.callback(ctx, self, value)
+                return self.callback(ctx, self, False)
 
-            return value
+            return False
 
-        # in the normal case, rely on Parameter.process_value
         return super().process_value(ctx, value)
 
 
 class Argument(Parameter):
-    """Arguments are positional parameters to a command.  They generally
-    provide fewer features than options but can have infinite ``nargs``
-    and are required by default.
-
-    All parameters are passed onwards to the constructor of :class:`Parameter`.
-
-    :param help: the help string.
-
-    .. versionchanged:: 8.5.0
-        Added the ``help`` parameter.
-    """
-
     param_type_name = "argument"
 
     def __init__(
@@ -3893,15 +2359,11 @@ class Argument(Parameter):
         help: str | None = None,
         **attrs: t.Any,
     ) -> None:
-        # Auto-detect the requirement status of the argument if not explicitly set.
         if required is None:
-            # The argument gets automatically required if it has no explicit default
-            # value set and is setup to match at least one value.
-            if attrs.get("default", UNSET) is UNSET:
-                required = attrs.get("nargs", 1) > 0
-            # If the argument has a default value, it is not required.
-            else:
-                required = False
+            # Required unless it has a default or accepts no value at all.
+            required = (
+                attrs.get("default", UNSET) is UNSET and attrs.get("nargs", 1) > 0
+            )
 
         if "multiple" in attrs:
             raise TypeError("__init__() got an unexpected keyword argument 'multiple'.")
@@ -3910,85 +2372,64 @@ class Argument(Parameter):
 
     @property
     def spec(self) -> str:
-        """Returns the argument's metavar, which is how the user reads it in
-        ``--help``. An argument has no flag to spell, so this is the
-        :attr:`metavar` if one was given, and the uppercased :attr:`name`
-        otherwise.
-
-        .. versionadded:: 8.6.0
-        """
-        if self.metavar is not None:
-            return self.metavar
-        return self.name.upper()
+        return self.name.upper() if self.metavar is None else self.metavar
 
     def make_metavar(self, ctx: Context) -> str:
         if self.metavar is not None:
             return self.metavar
-        var = self.type.get_metavar(param=self, ctx=ctx)
-        if not var:
-            var = self.name.upper()
-        # Types like ``Choice`` and ``DateTime`` already surround their metavar
-        # with square brackets to enumerate the allowed values. Reuse those
-        # outer brackets as the optional-argument indicator instead of wrapping
-        # the metavar in a second pair, which would produce ``[[a|b|c]]``.
-        already_bracketed = var.startswith("[") and var.endswith("]")
+
+        var = self.type.get_metavar(param=self, ctx=ctx) or self.name.upper()
+        # Types such as Choice bracket their metavar themselves, and those
+        # brackets serve to mark an optional argument as well.
+        bracketed = var.startswith("[") and var.endswith("]")
+
         if self.deprecated:
             var += "!"
-        if not self.required and not already_bracketed:
+
+        if not self.required and not bracketed:
             var = f"[{var}]"
+
         if self.nargs != 1:
             var += "..."
+
         return var
 
     def _parse_decls(
         self, decls: cabc.Sequence[str], expose_value: bool
     ) -> tuple[str, list[str], list[str]]:
         if not decls:
-            if not expose_value:
-                self._check_name_is_usable("", decls)
-                return "", [], []
-            raise TypeError("Argument is marked as exposed, but does not have a name.")
-        if len(decls) == 1:
-            name = arg = decls[0]
-            name = name.replace("-", "_").lower()
-        else:
+            if expose_value:
+                raise TypeError(
+                    "Argument is marked as exposed, but does not have a name."
+                )
+
+            self._check_name_is_usable("", decls)
+            return "", [], []
+
+        if len(decls) > 1:
             raise TypeError(
                 _(
                     "Arguments take exactly one parameter declaration, got"
                     " {length}: {decls}."
                 ).format(length=len(decls), decls=decls)
             )
+
+        (decl,) = decls
+        name = decl.replace("-", "_").lower()
         self._check_name_is_usable(name, decls)
-        return name, [arg], []
+        return name, [decl], []
 
     def get_usage_pieces(self, ctx: Context) -> list[str]:
         return [self.make_metavar(ctx)]
 
     def get_help_spec(self, ctx: Context) -> str:
-        """Returns the left column of the argument's help record: its metavar,
-        like ``FILENAME`` or ``[FILENAME]``.
-
-        .. versionadded:: 8.6.0
-        """
         return self.make_metavar(ctx)
 
     def get_help_record(self, ctx: Context) -> tuple[str, str]:
-        """Returns the argument's help row: its metavar and its help text.
-
-        Unlike :meth:`Option.get_help_record`, this never returns ``None``. An
-        argument cannot be hidden, so an undocumented one still gets a row, with
-        an empty description.
-
-        .. versionchanged:: 8.5.1
-            Always returns a tuple. It used to return ``None`` when ``help`` was
-            not set.
-        """
         return self.get_help_spec(ctx), self.help or ""
 
     def get_error_hint(self, ctx: Context | None) -> str:
-        if ctx is not None:
-            return f"'{self.get_help_spec(ctx)}'"
-        return f"'{self.spec}'"
+        return f"'{self.spec if ctx is None else self.get_help_spec(ctx)}'"
 
     def add_to_parser(self, parser: _OptionParser, ctx: Context) -> None:
         parser.add_argument(dest=self.name, nargs=self.nargs, obj=self)
@@ -3997,22 +2438,15 @@ class Argument(Parameter):
 def __getattr__(name: str) -> object:
     import warnings
 
-    if name == "BaseCommand":
-        warnings.warn(
-            "'BaseCommand' is deprecated and will be removed in Click 9.0. Use"
-            " 'Command' instead.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        return _BaseCommand
+    replacements = {"BaseCommand": "Command", "MultiCommand": "Group"}
 
-    if name == "MultiCommand":
+    if name in replacements:
         warnings.warn(
-            "'MultiCommand' is deprecated and will be removed in Click 9.0. Use"
-            " 'Group' instead.",
+            f"'{name}' is deprecated and will be removed in Click 9.0. Use"
+            f" '{replacements[name]}' instead.",
             DeprecationWarning,
             stacklevel=2,
         )
-        return _MultiCommand
+        return globals()[f"_{name}"]
 
     raise AttributeError(name)

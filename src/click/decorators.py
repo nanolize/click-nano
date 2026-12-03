@@ -22,10 +22,6 @@ FC = t.TypeVar("FC", bound="_AnyCallable | Command")
 
 
 def pass_context(f: t.Callable[t.Concatenate[Context, P], R]) -> t.Callable[P, R]:
-    """Marks a callback as wanting to receive the current context
-    object as first argument.
-    """
-
     def new_func(*args: P.args, **kwargs: P.kwargs) -> R:
         return f(get_current_context(), *args, **kwargs)
 
@@ -33,88 +29,48 @@ def pass_context(f: t.Callable[t.Concatenate[Context, P], R]) -> t.Callable[P, R
 
 
 def pass_obj(f: t.Callable[t.Concatenate[T, P], R]) -> t.Callable[P, R]:
-    """Similar to :func:`pass_context`, but only pass the object on the
-    context onwards (:attr:`Context.obj`).  This is useful if that object
-    represents the state of a nested system.
-    """
-
     def new_func(*args: P.args, **kwargs: P.kwargs) -> R:
         return f(get_current_context().obj, *args, **kwargs)
 
     return update_wrapper(new_func, f)
 
 
-def make_pass_decorator(
-    object_type: type[T], ensure: bool = False
+def _pass_from_context(
+    lookup: t.Callable[[Context], T],
 ) -> t.Callable[[t.Callable[t.Concatenate[T, P], R]], t.Callable[P, R]]:
-    """Given an object type this creates a decorator that will work
-    similar to :func:`pass_obj` but instead of passing the object of the
-    current context, it will find the innermost context of type
-    :func:`object_type`.
-
-    This generates a decorator that works roughly like this::
-
-        from functools import update_wrapper
-
-        def decorator(f):
-            @pass_context
-            def new_func(ctx, *args, **kwargs):
-                obj = ctx.find_object(object_type)
-                return ctx.invoke(f, obj, *args, **kwargs)
-            return update_wrapper(new_func, f)
-        return decorator
-
-    :param object_type: the type of the object to pass.
-    :param ensure: if set to `True`, a new object will be created and
-                   remembered on the context if it's not there yet.
-    """
-
     def decorator(f: t.Callable[t.Concatenate[T, P], R]) -> t.Callable[P, R]:
         def new_func(*args: P.args, **kwargs: P.kwargs) -> R:
             ctx = get_current_context()
-
-            obj: T | None
-            if ensure:
-                obj = ctx.ensure_object(object_type)
-            else:
-                obj = ctx.find_object(object_type)
-
-            if obj is None:
-                raise RuntimeError(
-                    "Managed to invoke callback without a context"
-                    f" object of type {object_type.__name__!r}"
-                    " existing."
-                )
-
-            return ctx.invoke(f, obj, *args, **kwargs)
+            return ctx.invoke(f, lookup(ctx), *args, **kwargs)
 
         return update_wrapper(new_func, f)
 
     return decorator
 
 
+def make_pass_decorator(
+    object_type: type[T], ensure: bool = False
+) -> t.Callable[[t.Callable[t.Concatenate[T, P], R]], t.Callable[P, R]]:
+    def lookup(ctx: Context) -> T:
+        find = ctx.ensure_object if ensure else ctx.find_object
+        obj = find(object_type)
+
+        if obj is None:
+            raise RuntimeError(
+                "Managed to invoke callback without a context"
+                f" object of type {object_type.__name__!r}"
+                " existing."
+            )
+
+        return obj
+
+    return _pass_from_context(lookup)
+
+
 def pass_meta_key(
     key: str, *, doc_description: str | None = None
 ) -> t.Callable[[t.Callable[t.Concatenate[T, P], R]], t.Callable[P, R]]:
-    """Create a decorator that passes a key from
-    :attr:`click.Context.meta` as the first argument to the decorated
-    function.
-
-    :param key: Key in ``Context.meta`` to pass.
-    :param doc_description: Description of the object being passed,
-        inserted into the decorator's docstring. Defaults to "the 'key'
-        key from Context.meta".
-
-    .. versionadded:: 8.0
-    """
-
-    def decorator(f: t.Callable[t.Concatenate[T, P], R]) -> t.Callable[P, R]:
-        def new_func(*args: P.args, **kwargs: P.kwargs) -> R:
-            ctx = get_current_context()
-            obj = ctx.meta[key]
-            return ctx.invoke(f, obj, *args, **kwargs)
-
-        return update_wrapper(new_func, f)
+    decorator = _pass_from_context(lambda ctx: ctx.meta[key])
 
     if doc_description is None:
         doc_description = f"the {key!r} key from :attr:`click.Context.meta`"
@@ -129,13 +85,10 @@ def pass_meta_key(
 CmdType = t.TypeVar("CmdType", bound=Command)
 
 
-# variant: no call, directly as decorator for a function.
 @t.overload
 def command(name: _AnyCallable) -> Command: ...
 
 
-# variant: with positional name and with positional or keyword cls argument:
-# @command(namearg, CommandCls, ...) or @command(namearg, cls=CommandCls, ...)
 @t.overload
 def command(
     name: str | None,
@@ -144,7 +97,6 @@ def command(
 ) -> t.Callable[[_AnyCallable], CmdType]: ...
 
 
-# variant: name omitted, cls _must_ be a keyword argument, @command(cls=CommandCls, ...)
 @t.overload
 def command(
     name: None = None,
@@ -154,7 +106,6 @@ def command(
 ) -> t.Callable[[_AnyCallable], CmdType]: ...
 
 
-# variant: with optional string name, no cls argument provided.
 @t.overload
 def command(
     name: str | None = ..., cls: None = None, **attrs: t.Any
@@ -166,82 +117,43 @@ def command(
     cls: type[CmdType] | None = None,
     **attrs: t.Any,
 ) -> Command | t.Callable[[_AnyCallable], Command | CmdType]:
-    r"""Creates a new :class:`Command` and uses the decorated function as
-    callback.  This will also automatically attach all decorated
-    :func:`option`\s and :func:`argument`\s as parameters to the command.
+    func: _AnyCallable | None = None
 
-    The name of the command defaults to the name of the function, converted to
-    lowercase, with underscores ``_`` replaced by dashes ``-``, and the suffixes
-    ``_command``, ``_cmd``, ``_group``, and ``_grp`` are removed. For example,
-    ``init_data_command`` becomes ``init-data``.
-
-    All keyword arguments are forwarded to the underlying command class.
-    For the ``params`` argument, any decorated params are appended to
-    the end of the list.
-
-    Once decorated the function turns into a :class:`Command` instance
-    that can be invoked as a command line utility or be attached to a
-    command :class:`Group`.
-
-    :param name: The name of the command. Defaults to modifying the function's
-        name as described above.
-    :param cls: The command class to create. Defaults to :class:`Command`.
-
-    .. versionchanged:: 8.2
-        The suffixes ``_command``, ``_cmd``, ``_group``, and ``_grp`` are
-        removed when generating the name.
-
-    .. versionchanged:: 8.1
-        This decorator can be applied without parentheses.
-
-    .. versionchanged:: 8.1
-        The ``params`` argument can be used. Decorated params are
-        appended to the end of the list.
-    """
-
-    func: t.Callable[[_AnyCallable], t.Any] | None = None
-
+    # Used without parentheses: the function comes in place of the name.
     if callable(name):
-        func = name
-        name = None
+        func, name = name, None
         assert cls is None, "Use 'command(cls=cls)(callable)' to specify a class."
         assert not attrs, "Use 'command(**kwargs)(callable)' to provide arguments."
 
-    if cls is None:
-        cls = t.cast("type[CmdType]", Command)
+    command_class = t.cast("type[CmdType]", Command if cls is None else cls)
 
     def decorator(f: _AnyCallable) -> CmdType:
         if isinstance(f, Command):
             raise TypeError("Attempted to convert a callback into a command twice.")
 
-        attr_params = attrs.pop("params", None)
-        params = attr_params if attr_params is not None else []
+        params = attrs.pop("params", None)
+        if params is None:
+            params = []
 
-        try:
-            decorator_params = f.__click_params__  # type: ignore
-        except AttributeError:
-            pass
-        else:
-            del f.__click_params__  # type: ignore
-            params.extend(reversed(decorator_params))
+        # The parameter decorators run bottom up, so their list is reversed.
+        memo = getattr(f, "__click_params__", None)
+        if memo is not None:
+            del f.__click_params__  # type: ignore[attr-defined]
+            params.extend(reversed(memo))
 
         if attrs.get("help") is None:
             attrs["help"] = f.__doc__
 
-        if t.TYPE_CHECKING:
-            assert cls is not None
-            assert not callable(name)
+        cmd_name = t.cast("str | None", name)
 
-        if name is not None:
-            cmd_name = name
-        else:
+        if cmd_name is None:
             cmd_name = f.__name__.lower().replace("_", "-")
-            cmd_left, sep, suffix = cmd_name.rpartition("-")
+            stem, sep, suffix = cmd_name.rpartition("-")
 
             if sep and suffix in {"command", "cmd", "group", "grp"}:
-                cmd_name = cmd_left
+                cmd_name = stem
 
-        cmd = cls(name=cmd_name, callback=f, params=params, **attrs)
+        cmd = command_class(name=cmd_name, callback=f, params=params, **attrs)
         cmd.__doc__ = f.__doc__
         return cmd
 
@@ -254,13 +166,10 @@ def command(
 GrpType = t.TypeVar("GrpType", bound=Group)
 
 
-# variant: no call, directly as decorator for a function.
 @t.overload
 def group(name: _AnyCallable) -> Group: ...
 
 
-# variant: with positional name and with positional or keyword cls argument:
-# @group(namearg, GroupCls, ...) or @group(namearg, cls=GroupCls, ...)
 @t.overload
 def group(
     name: str | None,
@@ -269,7 +178,6 @@ def group(
 ) -> t.Callable[[_AnyCallable], GrpType]: ...
 
 
-# variant: name omitted, cls _must_ be a keyword argument, @group(cmd=GroupCls, ...)
 @t.overload
 def group(
     name: None = None,
@@ -279,7 +187,6 @@ def group(
 ) -> t.Callable[[_AnyCallable], GrpType]: ...
 
 
-# variant: with optional string name, no cls argument provided.
 @t.overload
 def group(
     name: str | None = ..., cls: None = None, **attrs: t.Any
@@ -291,127 +198,78 @@ def group(
     cls: type[GrpType] | None = None,
     **attrs: t.Any,
 ) -> Group | t.Callable[[_AnyCallable], Group | GrpType]:
-    """Creates a new :class:`Group` with a function as callback.  This
-    works otherwise the same as :func:`command` just that the `cls`
-    parameter is set to :class:`Group`.
-
-    .. versionchanged:: 8.1
-        This decorator can be applied without parentheses.
-    """
-    if cls is None:
-        cls = t.cast("type[GrpType]", Group)
+    group_class = t.cast("type[GrpType]", Group if cls is None else cls)
 
     if callable(name):
-        return command(cls=cls, **attrs)(name)
+        return command(cls=group_class, **attrs)(name)
 
-    return command(name, cls, **attrs)
+    return command(name, group_class, **attrs)
 
 
 def _param_memo(f: t.Callable[..., t.Any], param: Parameter) -> None:
     if isinstance(f, Command):
         f.params.append(param)
-    else:
-        if not hasattr(f, "__click_params__"):
-            f.__click_params__ = []  # type: ignore
+        return
 
-        f.__click_params__.append(param)  # type: ignore
+    if not hasattr(f, "__click_params__"):
+        f.__click_params__ = []  # type: ignore
+
+    f.__click_params__.append(param)  # type: ignore
+
+
+def _param_decorator(
+    cls: type[Parameter], param_decls: tuple[str, ...], attrs: dict[str, t.Any]
+) -> t.Callable[[FC], FC]:
+    def decorator(f: FC) -> FC:
+        _param_memo(f, cls(param_decls, **attrs))
+        return f
+
+    return decorator
 
 
 def argument(
     *param_decls: str, cls: type[Argument] | None = None, **attrs: t.Any
 ) -> t.Callable[[FC], FC]:
-    """Attaches an argument to the command.  All positional arguments are
-    passed as parameter declarations to :class:`Argument`; all keyword
-    arguments are forwarded unchanged (except ``cls``).
-    This is equivalent to creating an :class:`Argument` instance manually
-    and attaching it to the :attr:`Command.params` list.
-
-    For the default argument class, refer to :class:`Argument` and
-    :class:`Parameter` for descriptions of parameters.
-
-    :param cls: the argument class to instantiate.  This defaults to
-                :class:`Argument`.
-    :param param_decls: Passed as positional arguments to the constructor of
-        ``cls``.
-    :param attrs: Passed as keyword arguments to the constructor of ``cls``.
-    """
-    if cls is None:
-        cls = Argument
-
-    def decorator(f: FC) -> FC:
-        _param_memo(f, cls(param_decls, **attrs))
-        return f
-
-    return decorator
+    return _param_decorator(cls or Argument, param_decls, attrs)
 
 
 def option(
     *param_decls: str, cls: type[Option] | None = None, **attrs: t.Any
 ) -> t.Callable[[FC], FC]:
-    """Attaches an option to the command.  All positional arguments are
-    passed as parameter declarations to :class:`Option`; all keyword
-    arguments are forwarded unchanged (except ``cls``).
-    This is equivalent to creating an :class:`Option` instance manually
-    and attaching it to the :attr:`Command.params` list.
-
-    For the default option class, refer to :class:`Option` and
-    :class:`Parameter` for descriptions of parameters.
-
-    :param cls: the option class to instantiate.  This defaults to
-                :class:`Option`.
-    :param param_decls: Passed as positional arguments to the constructor of
-        ``cls``.
-    :param attrs: Passed as keyword arguments to the constructor of ``cls``.
-    """
-    if cls is None:
-        cls = Option
-
-    def decorator(f: FC) -> FC:
-        _param_memo(f, cls(param_decls, **attrs))
-        return f
-
-    return decorator
+    return _param_decorator(cls or Option, param_decls, attrs)
 
 
 def confirmation_option(*param_decls: str, **kwargs: t.Any) -> t.Callable[[FC], FC]:
-    """Add a ``--yes`` option which shows a prompt before continuing if
-    not passed. If the prompt is declined, the program will exit.
-
-    :param param_decls: One or more option names. Defaults to the single
-        value ``"--yes"``.
-    :param kwargs: Extra arguments are passed to :func:`option`.
-    """
-
     def callback(ctx: Context, param: Parameter, value: bool) -> None:
         if not value:
             ctx.abort()
-
-    if not param_decls:
-        param_decls = ("--yes",)
 
     kwargs.setdefault("is_flag", True)
     kwargs.setdefault("callback", callback)
     kwargs.setdefault("expose_value", False)
     kwargs.setdefault("prompt", _("Do you want to continue?"))
     kwargs.setdefault("help", _("Confirm the action without prompting."))
-    return option(*param_decls, **kwargs)
+    return option(*(param_decls or ("--yes",)), **kwargs)
 
 
 def password_option(*param_decls: str, **kwargs: t.Any) -> t.Callable[[FC], FC]:
-    """Add a ``--password`` option which prompts for a password, hiding
-    input and asking to enter the value again for confirmation.
-
-    :param param_decls: One or more option names. Defaults to the single
-        value ``"--password"``.
-    :param kwargs: Extra arguments are passed to :func:`option`.
-    """
-    if not param_decls:
-        param_decls = ("--password",)
-
     kwargs.setdefault("prompt", True)
     kwargs.setdefault("confirmation_prompt", True)
     kwargs.setdefault("hide_input", True)
-    return option(*param_decls, **kwargs)
+    return option(*(param_decls or ("--password",)), **kwargs)
+
+
+def _eager_flag(
+    param_decls: tuple[str, ...],
+    kwargs: dict[str, t.Any],
+    default_decl: str,
+    help: str,
+) -> t.Callable[[FC], FC]:
+    kwargs.setdefault("is_flag", True)
+    kwargs.setdefault("expose_value", False)
+    kwargs.setdefault("is_eager", True)
+    kwargs.setdefault("help", help)
+    return option(*(param_decls or (default_decl,)), **kwargs)
 
 
 def version_option(
@@ -422,72 +280,22 @@ def version_option(
     message: str | None = None,
     **kwargs: t.Any,
 ) -> t.Callable[[FC], FC]:
-    """Add a ``--version`` option which immediately prints the version
-    number and exits the program.
-
-    If ``version`` is not provided, Click will try to detect it using
-    :func:`importlib.metadata.version` to get the version for the
-    ``package_name``.
-
-    If ``package_name`` is not provided, Click will try to detect it by
-    inspecting the stack frames. If the detected (or given) name does
-    not match an installed distribution, Click resolves it as an import
-    (top-level module) name via
-    :func:`importlib.metadata.packages_distributions`, so e.g. ``PIL``
-    resolves to the ``Pillow`` distribution.
-
-    .. note::
-        The parameters and message variables accepted by this option are frozen: no new
-        slots will be added, to keep the common case simple and predictable. Extra
-        values have no single right format: a path can point to the entry point or to
-        the module, and a Python version can be the full string or only ``X.Y``. If you
-        need values it does not expose, such as a file path, the Python version, or git
-        metadata, use :func:`custom_version_option` to render the output yourself.
-
-    :param version: The version number to show. If not provided, Click
-        will try to detect it.
-    :param param_decls: One or more option names. Defaults to the single
-        value ``"--version"``.
-    :param package_name: The package name to detect the version from. If
-        not provided, Click will try to detect it.
-    :param prog_name: The name of the CLI to show in the message. If not
-        provided, it will be detected from the command.
-    :param message: The message to show. The values ``%(prog)s``,
-        ``%(package)s``, and ``%(version)s`` are available. Defaults to
-        ``"%(prog)s, version %(version)s"``.
-    :param kwargs: Extra arguments are passed to :func:`option`.
-    :raise RuntimeError: ``version`` could not be detected.
-
-    .. versionchanged:: 8.0
-        Add the ``package_name`` parameter, and the ``%(package)s``
-        value for messages.
-
-    .. versionchanged:: 8.0
-        Use :mod:`importlib.metadata` instead of ``pkg_resources``. The
-        version is detected based on the package name, not the entry
-        point name. The Python package name must match the installed
-        package name, or be passed with ``package_name=``.
-
-    .. versionchanged:: 8.4.2
-        When ``package_name`` does not match an installed distribution,
-        Click now resolves it as an import (top-level module).
-    """
     if message is None:
         message = _("%(prog)s, version %(version)s")
 
     if version is None and package_name is None:
+        # The top-level package of the module that called this function.
         frame = inspect.currentframe()
-        f_back = frame.f_back if frame is not None else None
-        f_globals = f_back.f_globals if f_back is not None else None
-        # break reference cycle
-        # https://docs.python.org/3/library/inspect.html#the-interpreter-stack
-        del frame
+        caller = frame.f_back if frame is not None else None
+        caller_globals = caller.f_globals if caller is not None else None
+        # A frame holds a reference to itself through its locals.
+        del frame, caller
 
-        if f_globals is not None:
-            package_name = f_globals.get("__name__")
+        if caller_globals is not None:
+            package_name = caller_globals.get("__name__")
 
             if package_name == "__main__":
-                package_name = f_globals.get("__package__")
+                package_name = caller_globals.get("__package__")
 
             if package_name:
                 package_name = package_name.partition(".")[0]
@@ -496,9 +304,7 @@ def version_option(
         if not value or ctx.resilient_parsing:
             return
 
-        nonlocal prog_name
-        nonlocal version
-        nonlocal package_name
+        nonlocal prog_name, version, package_name
 
         if prog_name is None:
             prog_name = ctx.find_root().info_name
@@ -509,26 +315,27 @@ def version_option(
             try:
                 version = importlib.metadata.version(package_name)
             except importlib.metadata.PackageNotFoundError:
-                # The given name didn't match an installed distribution.
-                # Try resolving it as an import (top-level module) name,
-                # e.g. ``PIL`` is provided by the ``Pillow`` distribution.
-                distributions = importlib.metadata.packages_distributions().get(
+                # It may be an import name that a distribution of another
+                # name provides, as PIL is provided by Pillow.
+                providers = importlib.metadata.packages_distributions().get(
                     package_name, []
                 )
-                if len(distributions) == 1:
-                    package_name = distributions[0]
-                    version = importlib.metadata.version(package_name)
-                elif len(distributions) > 1:
-                    raise RuntimeError(
-                        f"{package_name!r} maps to multiple installed"
-                        f" distributions ({', '.join(distributions)})."
-                        " Pass 'package_name' to disambiguate."
-                    ) from None
-                else:
+
+                if not providers:
                     raise RuntimeError(
                         f"{package_name!r} is not installed. Try passing"
                         " 'package_name' instead."
                     ) from None
+
+                if len(providers) > 1:
+                    raise RuntimeError(
+                        f"{package_name!r} maps to multiple installed"
+                        f" distributions ({', '.join(providers)})."
+                        " Pass 'package_name' to disambiguate."
+                    ) from None
+
+                package_name = providers[0]
+                version = importlib.metadata.version(package_name)
 
         if version is None:
             raise RuntimeError(
@@ -541,15 +348,10 @@ def version_option(
         )
         ctx.exit()
 
-    if not param_decls:
-        param_decls = ("--version",)
-
-    kwargs.setdefault("is_flag", True)
-    kwargs.setdefault("expose_value", False)
-    kwargs.setdefault("is_eager", True)
-    kwargs.setdefault("help", _("Show the version and exit."))
     kwargs["callback"] = callback
-    return option(*param_decls, **kwargs)
+    return _eager_flag(
+        param_decls, kwargs, "--version", _("Show the version and exit.")
+    )
 
 
 def custom_version_option(
@@ -557,65 +359,22 @@ def custom_version_option(
     *param_decls: str,
     **kwargs: t.Any,
 ) -> t.Callable[[FC], FC]:
-    """Add a ``--version`` option whose output is produced by ``callback``.
-
-    This is the customizable companion to :func:`version_option`. Where
-    :func:`version_option` is intentionally limited to a fixed message and
-    a small set of values, this option calls ``callback`` to build the
-    whole string to print. Use it when you need values that
-    :func:`version_option` does not expose, such as a file path, the
-    Python version, or git metadata.
-
-    :param callback: Called with the current :class:`Context` when the
-        option is invoked. Its return value is printed, then the program
-        exits.
-    :param param_decls: One or more option names. Defaults to the single
-        value ``--version``.
-    :param kwargs: Extra arguments are passed to :func:`option`.
-
-    .. versionadded:: 8.5.0
-    """
-
     def show_version(ctx: Context, param: Parameter, value: bool) -> None:
-        if not value or ctx.resilient_parsing:
-            return
+        if value and not ctx.resilient_parsing:
+            echo(callback(ctx), color=ctx.color)
+            ctx.exit()
 
-        echo(callback(ctx), color=ctx.color)
-        ctx.exit()
-
-    if not param_decls:
-        param_decls = ("--version",)
-
-    kwargs.setdefault("is_flag", True)
-    kwargs.setdefault("expose_value", False)
-    kwargs.setdefault("is_eager", True)
-    kwargs.setdefault("help", _("Show the version and exit."))
     kwargs["callback"] = show_version
-    return option(*param_decls, **kwargs)
+    return _eager_flag(
+        param_decls, kwargs, "--version", _("Show the version and exit.")
+    )
 
 
 def help_option(*param_decls: str, **kwargs: t.Any) -> t.Callable[[FC], FC]:
-    """Pre-configured ``--help`` option which immediately prints the help page
-    and exits the program.
-
-    :param param_decls: One or more option names. Defaults to the single
-        value ``"--help"``.
-    :param kwargs: Extra arguments are passed to :func:`option`.
-    """
-
     def show_help(ctx: Context, param: Parameter, value: bool) -> None:
-        """Callback that print the help page on ``<stdout>`` and exits."""
         if value and not ctx.resilient_parsing:
             echo(ctx.get_help(), color=ctx.color)
             ctx.exit()
 
-    if not param_decls:
-        param_decls = ("--help",)
-
-    kwargs.setdefault("is_flag", True)
-    kwargs.setdefault("expose_value", False)
-    kwargs.setdefault("is_eager", True)
-    kwargs.setdefault("help", _("Show this message and exit."))
     kwargs.setdefault("callback", show_help)
-
-    return option(*param_decls, **kwargs)
+    return _eager_flag(param_decls, kwargs, "--help", _("Show this message and exit."))

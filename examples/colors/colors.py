@@ -1,24 +1,7 @@
 import click
 
-
-all_colors = (
-    "black",
-    "red",
-    "green",
-    "yellow",
-    "blue",
-    "magenta",
-    "cyan",
-    "white",
-    "bright_black",
-    "bright_red",
-    "bright_green",
-    "bright_yellow",
-    "bright_blue",
-    "bright_magenta",
-    "bright_cyan",
-    "bright_white",
-)
+_base = ("black", "red", "green", "yellow", "blue", "magenta", "cyan", "white")
+all_colors = _base + tuple(f"bright_{color}" for color in _base)
 
 
 @click.command()
@@ -28,12 +11,13 @@ def cli():
 
     Give it a try!
     """
-    for color in all_colors:
-        click.echo(click.style(f"I am colored {color}", fg=color))
-    for color in all_colors:
-        click.echo(click.style(f"I am colored {color} and bold", fg=color, bold=True))
-    for color in all_colors:
-        click.echo(click.style(f"I am reverse colored {color}", fg=color, reverse=True))
+    for text, styles in (
+        ("I am colored {}", {}),
+        ("I am colored {} and bold", {"bold": True}),
+        ("I am reverse colored {}", {"reverse": True}),
+    ):
+        for color in all_colors:
+            click.secho(text.format(color), fg=color, **styles)
 
-    click.echo(click.style("I am blinking", blink=True))
-    click.echo(click.style("I am underlined", underline=True))
+    click.secho("I am blinking", blink=True)
+    click.secho("I am underlined", underline=True)

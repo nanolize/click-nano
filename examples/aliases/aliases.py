@@ -5,28 +5,24 @@ import click
 
 
 class Config:
-    """The config in this example only holds aliases."""
-
     def __init__(self):
         self.path = os.getcwd()
         self.aliases = {}
 
     def add_alias(self, alias, cmd):
-        self.aliases.update({alias: cmd})
+        self.aliases[alias] = cmd
 
     def read_config(self, filename):
         parser = configparser.RawConfigParser()
         parser.read([filename])
-        try:
+
+        if parser.has_section("aliases"):
             self.aliases.update(parser.items("aliases"))
-        except configparser.NoSectionError:
-            pass
 
     def write_config(self, filename):
         parser = configparser.RawConfigParser()
-        parser.add_section("aliases")
-        for key, value in self.aliases.items():
-            parser.set("aliases", key, value)
+        parser["aliases"] = self.aliases
+
         with open(filename, "wb") as file:
             parser.write(file)
 
@@ -35,54 +31,42 @@ pass_config = click.make_pass_decorator(Config, ensure=True)
 
 
 class AliasedGroup(click.Group):
-    """This subclass of a group supports looking up aliases in a config
-    file and with a bit of magic.
+    """Finds a command by its name, by an alias from the config file, or by
+    an unambiguous prefix of its name.
     """
 
     def get_command(self, ctx, cmd_name):
-        # Step one: built-in commands as normal
-        rv = click.Group.get_command(self, ctx, cmd_name)
+        rv = super().get_command(ctx, cmd_name)
+
         if rv is not None:
             return rv
 
-        # Step two: find the config object and ensure it's there.  This
-        # will create the config object is missing.
-        cfg = ctx.ensure_object(Config)
+        aliases = ctx.ensure_object(Config).aliases
 
-        # Step three: look up an explicit command alias in the config
-        if cmd_name in cfg.aliases:
-            actual_cmd = cfg.aliases[cmd_name]
-            return click.Group.get_command(self, ctx, actual_cmd)
+        if cmd_name in aliases:
+            return super().get_command(ctx, aliases[cmd_name])
 
-        # Alternative option: if we did not find an explicit alias we
-        # allow automatic abbreviation of the command.  "status" for
-        # instance will match "st".  We only allow that however if
-        # there is only one command.
-        matches = [
-            x for x in self.list_commands(ctx) if x.lower().startswith(cmd_name.lower())
-        ]
-        if not matches:
-            return None
-        elif len(matches) == 1:
-            return click.Group.get_command(self, ctx, matches[0])
-        ctx.fail(f"Too many matches: {', '.join(sorted(matches))}")
+        prefix = cmd_name.lower()
+        matches = [x for x in self.list_commands(ctx) if x.lower().startswith(prefix)]
+
+        if len(matches) > 1:
+            ctx.fail(f"Too many matches: {', '.join(sorted(matches))}")
+
+        return super().get_command(ctx, matches[0]) if matches else None
 
     def resolve_command(self, ctx, args):
-        # always return the command's name, not the alias
+        # The command's own name, never the alias it was found by.
         _, cmd, args = super().resolve_command(ctx, args)
         return cmd.name, cmd, args
 
 
 def read_config(ctx, param, value):
-    """Callback that is used whenever --config is passed.  We use this to
-    always load the correct config.  This means that the config is loaded
-    even if the group itself never executes so our aliases stay always
-    available.
-    """
-    cfg = ctx.ensure_object(Config)
+    # A callback, so that the aliases are loaded even when the group itself
+    # never runs.
     if value is None:
         value = os.path.join(os.path.dirname(__file__), "aliases.ini")
-    cfg.read_config(value)
+
+    ctx.ensure_object(Config).read_config(value)
     return value
 
 

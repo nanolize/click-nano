@@ -1,11 +1,6 @@
 # This module is based on the excellent work by Adam Bartoš who
 # provided a lot of what went into the implementation here in
 # the discussion to issue1602 in the Python bug tracker.
-#
-# There are some general differences in regards to how this works
-# compared to the original patches as we do not need to patch
-# the entire interpreter but just work in our little world of
-# echo and prompt.
 from __future__ import annotations
 
 import collections.abc as cabc
@@ -66,8 +61,6 @@ MAX_BYTES_WRITTEN = 32767
 
 if t.TYPE_CHECKING:
     try:
-        # Using `typing_extensions.Buffer` instead of `collections.abc`
-        # on Windows for some reason does not have `Sized` implemented.
         from collections.abc import Buffer  # type: ignore
     except ImportError:
         from typing_extensions import Buffer
@@ -75,8 +68,7 @@ if t.TYPE_CHECKING:
 try:
     from ctypes import pythonapi
 except ImportError:
-    # On PyPy we cannot get buffers so our ability to operate here is
-    # severely limited.
+    # PyPy gives no access to buffers, so console streams are not offered.
     get_buffer = None
 else:
 
@@ -99,16 +91,15 @@ else:
     PyBuffer_Release = pythonapi.PyBuffer_Release
 
     def get_buffer(obj: Buffer, writable: bool = False) -> Array[c_char]:
-        buf = Py_buffer()
-        flags: int = PyBUF_WRITABLE if writable else PyBUF_SIMPLE
-        PyObject_GetBuffer(py_object(obj), byref(buf), flags)
+        view = Py_buffer()
+        PyObject_GetBuffer(
+            py_object(obj), byref(view), PyBUF_WRITABLE if writable else PyBUF_SIMPLE
+        )
 
         try:
-            buffer_type = c_char * buf.len
-            out: Array[c_char] = buffer_type.from_address(buf.buf)
-            return out
+            return (c_char * view.len).from_address(view.buf)
         finally:
-            PyBuffer_Release(byref(buf))
+            PyBuffer_Release(byref(view))
 
 
 class _WindowsConsoleRawIOBase(io.RawIOBase):
@@ -125,34 +116,33 @@ class _WindowsConsoleReader(_WindowsConsoleRawIOBase):
         return True
 
     def readinto(self, b: Buffer) -> int:
-        bytes_to_be_read = len(b)
-        if not bytes_to_be_read:
+        size = len(b)
+
+        if not size:
             return 0
-        elif bytes_to_be_read % 2:
+
+        if size % 2:
             raise ValueError(
                 "cannot read odd number of bytes from UTF-16-LE encoded console"
             )
 
         buffer = get_buffer(b, writable=True)
-        code_units_to_be_read = bytes_to_be_read // 2
-        code_units_read = c_ulong()
-
-        rv = ReadConsoleW(
-            HANDLE(self.handle),
-            buffer,
-            code_units_to_be_read,
-            byref(code_units_read),
-            None,
+        units_read = c_ulong()
+        ok = ReadConsoleW(
+            HANDLE(self.handle), buffer, size // 2, byref(units_read), None
         )
+
         if GetLastError() == ERROR_OPERATION_ABORTED:
-            # wait for KeyboardInterrupt
+            # Give the KeyboardInterrupt time to arrive.
             time.sleep(0.1)
-        if not rv:
+
+        if not ok:
             raise OSError(_("Windows error: {error}").format(error=GetLastError()))
 
         if buffer[0] == EOF:
             return 0
-        return 2 * code_units_read.value
+
+        return 2 * units_read.value
 
 
 class _WindowsConsoleWriter(_WindowsConsoleRawIOBase):
@@ -163,31 +153,35 @@ class _WindowsConsoleWriter(_WindowsConsoleRawIOBase):
     def _get_error_message(errno: int) -> str:
         if errno == ERROR_SUCCESS:
             return "ERROR_SUCCESS"
-        elif errno == ERROR_NOT_ENOUGH_MEMORY:
+
+        if errno == ERROR_NOT_ENOUGH_MEMORY:
             return "ERROR_NOT_ENOUGH_MEMORY"
+
         return _("Windows error: {error}").format(error=errno)
 
     def write(self, b: Buffer) -> int:
-        bytes_to_be_written = len(b)
-        buf = get_buffer(b)
-        code_units_to_be_written = min(bytes_to_be_written, MAX_BYTES_WRITTEN) // 2
-        code_units_written = c_ulong()
-
+        size = len(b)
+        units_written = c_ulong()
         WriteConsoleW(
             HANDLE(self.handle),
-            buf,
-            code_units_to_be_written,
-            byref(code_units_written),
+            get_buffer(b),
+            min(size, MAX_BYTES_WRITTEN) // 2,
+            byref(units_written),
             None,
         )
-        bytes_written = 2 * code_units_written.value
+        written = 2 * units_written.value
 
-        if bytes_written == 0 and bytes_to_be_written > 0:
+        if written == 0 and size > 0:
             raise OSError(self._get_error_message(GetLastError()))
-        return bytes_written
+
+        return written
 
 
 class ConsoleStream:
+    """Text goes to the console as UTF-16, bytes go to the original
+    binary stream.
+    """
+
     def __init__(self, text_stream: t.TextIO, byte_stream: t.BinaryIO) -> None:
         self._text_stream = text_stream
         self.buffer = byte_stream
@@ -199,10 +193,12 @@ class ConsoleStream:
     def write(self, x: t.AnyStr) -> int:
         if isinstance(x, str):
             return self._text_stream.write(x)
+
         try:
             self.flush()
         except Exception:
             pass
+
         return self.buffer.write(x)
 
     def writelines(self, lines: cabc.Iterable[t.AnyStr]) -> None:
@@ -219,36 +215,32 @@ class ConsoleStream:
         return f"<ConsoleStream name={self.name!r} encoding={self.encoding!r}>"
 
 
-def _get_text_stdin(buffer_stream: t.BinaryIO) -> t.TextIO:
+def _console_stream(raw: io.BufferedIOBase, buffer_stream: t.BinaryIO) -> t.TextIO:
     text_stream = _NonClosingTextIOWrapper(
-        io.BufferedReader(_WindowsConsoleReader(STDIN_HANDLE)),
-        "utf-16-le",
-        "strict",
-        line_buffering=True,
+        t.cast(t.BinaryIO, raw), "utf-16-le", "strict", line_buffering=True
     )
     return t.cast(t.TextIO, ConsoleStream(text_stream, buffer_stream))
+
+
+def _get_text_stdin(buffer_stream: t.BinaryIO) -> t.TextIO:
+    return _console_stream(
+        io.BufferedReader(_WindowsConsoleReader(STDIN_HANDLE)), buffer_stream
+    )
 
 
 def _get_text_stdout(buffer_stream: t.BinaryIO) -> t.TextIO:
-    text_stream = _NonClosingTextIOWrapper(
-        io.BufferedWriter(_WindowsConsoleWriter(STDOUT_HANDLE)),
-        "utf-16-le",
-        "strict",
-        line_buffering=True,
+    return _console_stream(
+        io.BufferedWriter(_WindowsConsoleWriter(STDOUT_HANDLE)), buffer_stream
     )
-    return t.cast(t.TextIO, ConsoleStream(text_stream, buffer_stream))
 
 
 def _get_text_stderr(buffer_stream: t.BinaryIO) -> t.TextIO:
-    text_stream = _NonClosingTextIOWrapper(
-        io.BufferedWriter(_WindowsConsoleWriter(STDERR_HANDLE)),
-        "utf-16-le",
-        "strict",
-        line_buffering=True,
+    return _console_stream(
+        io.BufferedWriter(_WindowsConsoleWriter(STDERR_HANDLE)), buffer_stream
     )
-    return t.cast(t.TextIO, ConsoleStream(text_stream, buffer_stream))
 
 
+# By file descriptor.
 _stream_factories: cabc.Mapping[int, t.Callable[[t.BinaryIO], t.TextIO]] = {
     0: _get_text_stdin,
     1: _get_text_stdout,
@@ -280,13 +272,10 @@ def _get_windows_console_stream(
     ):
         return None
 
-    func = _stream_factories.get(f.fileno())
-    if func is None:
+    factory = _stream_factories.get(f.fileno())
+    buffer = getattr(f, "buffer", None)
+
+    if factory is None or buffer is None:
         return None
 
-    b = getattr(f, "buffer", None)
-
-    if b is None:
-        return None
-
-    return func(b)
+    return factory(buffer)

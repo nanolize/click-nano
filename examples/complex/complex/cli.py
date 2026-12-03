@@ -1,8 +1,8 @@
+import importlib
 import os
 import sys
 
 import click
-
 
 CONTEXT_SETTINGS = dict(auto_envvar_prefix="COMPLEX")
 
@@ -13,13 +13,10 @@ class Environment:
         self.home = os.getcwd()
 
     def log(self, msg, *args):
-        """Logs a message to stderr."""
-        if args:
-            msg %= args
-        click.echo(msg, file=sys.stderr)
+        """Logs a %-formatted message to stderr."""
+        click.echo(msg % args if args else msg, file=sys.stderr)
 
     def vlog(self, msg, *args):
-        """Logs a message to stderr only if verbose is enabled."""
         if self.verbose:
             self.log(msg, *args)
 
@@ -29,20 +26,20 @@ cmd_folder = os.path.abspath(os.path.join(os.path.dirname(__file__), "commands")
 
 
 class ComplexCLI(click.Group):
+    """Each commands/cmd_NAME.py module provides the command NAME as ``cli``."""
+
     def list_commands(self, ctx):
-        rv = []
-        for filename in os.listdir(cmd_folder):
-            if filename.endswith(".py") and filename.startswith("cmd_"):
-                rv.append(filename[4:-3])
-        rv.sort()
-        return rv
+        return sorted(
+            filename[4:-3]
+            for filename in os.listdir(cmd_folder)
+            if filename.endswith(".py") and filename.startswith("cmd_")
+        )
 
     def get_command(self, ctx, name):
         try:
-            mod = __import__(f"complex.commands.cmd_{name}", None, None, ["cli"])
+            return importlib.import_module(f"complex.commands.cmd_{name}").cli
         except ImportError:
-            return
-        return mod.cli
+            return None
 
 
 @click.command(cls=ComplexCLI, context_settings=CONTEXT_SETTINGS)
@@ -56,5 +53,6 @@ class ComplexCLI(click.Group):
 def cli(ctx, verbose, home):
     """A complex command line interface."""
     ctx.verbose = verbose
+
     if home is not None:
         ctx.home = home

@@ -5,18 +5,11 @@ import typing as t
 
 
 class Sentinel(enum.Enum):
-    """Enum used to define sentinel values.
-
-    .. seealso::
-
-        `PEP 661 - Sentinel Values <https://peps.python.org/pep-0661/>`_.
-    """
-
     UNSET = object()
     FLAG_NEEDS_VALUE = object()
 
     def __repr__(self) -> str:
-        return f"{self.__class__.__name__}.{self.name}"
+        return f"{type(self).__name__}.{self.name}"
 
     def __copy__(self) -> Sentinel:
         return self
@@ -24,22 +17,14 @@ class Sentinel(enum.Enum):
     def __deepcopy__(self, memo: dict[int, t.Any]) -> Sentinel:
         return self
 
+    # The member values are bare objects, so pickle members by name.
     def __reduce_ex__(self, protocol: object) -> tuple[t.Any, ...]:
-        return getattr, (self.__class__, self.name)
+        return getattr, (type(self), self.name)
 
 
 UNSET: t.Literal[Sentinel.UNSET] = Sentinel.UNSET
-"""Sentinel used to indicate that a value is not set."""
-
+# The parser's marker for an option given without the value it may omit.
 FLAG_NEEDS_VALUE: t.Literal[Sentinel.FLAG_NEEDS_VALUE] = Sentinel.FLAG_NEEDS_VALUE
-"""Sentinel used to indicate an option was passed as a flag without a
-value but is not a flag option.
-
-``Option.consume_value`` uses this to prompt or use the ``flag_value``.
-"""
 
 T_UNSET: t.TypeAlias = t.Literal[Sentinel.UNSET]
-"""Type hint for the :data:`UNSET` sentinel value."""
-
 T_FLAG_NEEDS_VALUE: t.TypeAlias = t.Literal[Sentinel.FLAG_NEEDS_VALUE]
-"""Type hint for the :data:`FLAG_NEEDS_VALUE` sentinel value."""

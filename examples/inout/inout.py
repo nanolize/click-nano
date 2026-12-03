@@ -22,9 +22,6 @@ def cli(input, output):
         inout - foo.txt
     """
     for f in input:
-        while True:
-            chunk = f.read(1024)
-            if not chunk:
-                break
+        while chunk := f.read(1024):
             output.write(chunk)
             output.flush()

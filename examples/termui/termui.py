@@ -8,23 +8,20 @@ import click
 @click.group()
 def cli():
     """This script showcases different terminal UI helpers in Click."""
-    pass
 
 
 @cli.command()
 def colordemo():
     """Demonstrates ANSI color support."""
     for color in "red", "green", "blue":
-        click.echo(click.style(f"I am colored {color}", fg=color))
-        click.echo(click.style(f"I am background colored {color}", bg=color))
+        click.secho(f"I am colored {color}", fg=color)
+        click.secho(f"I am background colored {color}", bg=color)
 
 
 @cli.command()
 def pager():
     """Demonstrates using the pager."""
-    lines = []
-    for x in range(200):
-        lines.append(f"{click.style(str(x), fg='green')}. Hello World!")
+    lines = (f"{click.style(str(x), fg='green')}. Hello World!" for x in range(200))
     click.echo_via_pager("\n".join(lines))
 
 
@@ -42,62 +39,61 @@ def progress(count):
     def process_slowly(item):
         time.sleep(0.002 * random.random())
 
-    def filter(items):
-        for item in items:
-            if random.random() > 0.3:
-                yield item
+    def process_all(bar):
+        with bar:
+            for item in bar:
+                process_slowly(item)
 
-    with click.progressbar(
-        items, label="Processing accounts", fill_char=click.style("#", fg="green")
-    ) as bar:
-        for item in bar:
-            process_slowly(item)
+    process_all(
+        click.progressbar(
+            items, label="Processing accounts", fill_char=click.style("#", fg="green")
+        )
+    )
 
     def show_item(item):
         if item is not None:
             return f"Item #{item}"
 
-    with click.progressbar(
-        filter(items),
-        label="Committing transaction",
-        fill_char=click.style("#", fg="yellow"),
-        item_show_func=show_item,
-    ) as bar:
-        for item in bar:
-            process_slowly(item)
+    # A generator has no length, so this bar cannot show a percentage.
+    process_all(
+        click.progressbar(
+            (item for item in items if random.random() > 0.3),
+            label="Committing transaction",
+            fill_char=click.style("#", fg="yellow"),
+            item_show_func=show_item,
+        )
+    )
+    process_all(
+        click.progressbar(
+            length=count,
+            label="Counting",
+            bar_template="%(label)s  %(bar)s | %(info)s",
+            fill_char=click.style("█", fg="cyan"),
+            empty_char=" ",
+        )
+    )
+    process_all(
+        click.progressbar(
+            length=count,
+            width=0,
+            show_percent=False,
+            show_eta=False,
+            fill_char=click.style("#", fg="magenta"),
+        )
+    )
 
-    with click.progressbar(
-        length=count,
-        label="Counting",
-        bar_template="%(label)s  %(bar)s | %(info)s",
-        fill_char=click.style("█", fg="cyan"),
-        empty_char=" ",
-    ) as bar:
-        for item in bar:
-            process_slowly(item)
-
-    with click.progressbar(
-        length=count,
-        width=0,
-        show_percent=False,
-        show_eta=False,
-        fill_char=click.style("#", fg="magenta"),
-    ) as bar:
-        for item in bar:
-            process_slowly(item)
-
-    # 'Non-linear progress bar'
+    # Steps of growing size, reported with update().
     steps = [math.exp(x * 1.0 / 20) - 1 for x in range(20)]
-    count = int(sum(steps))
+
     with click.progressbar(
-        length=count,
+        length=int(sum(steps)),
         show_percent=False,
         label="Slowing progress bar",
         fill_char=click.style("█", fg="green"),
     ) as bar:
-        for item in steps:
-            time.sleep(item)
-            bar.update(item)
+        for step in steps:
+            time.sleep(step)
+            bar.update(step)
 
 
 @cli.command()
@@ -117,16 +113,15 @@ def locate(url):
 @cli.command()
 def edit():
     """Opens an editor with some text in it."""
-    MARKER = "# Everything below is ignored\n"
-    message = click.edit(f"\n\n{MARKER}")
-    if message is not None:
-        msg = message.split(MARKER, 1)[0].rstrip("\n")
-        if not msg:
-            click.echo("Empty message!")
-        else:
-            click.echo(f"Message:\n{msg}")
-    else:
+    marker = "# Everything below is ignored\n"
+    message = click.edit(f"\n\n{marker}")
+
+    if message is None:
         click.echo("You did not enter anything!")
+        return
+
+    msg = message.split(marker, 1)[0].rstrip("\n")
+    click.echo(f"Message:\n{msg}" if msg else "Empty message!")
 
 
 @cli.command()
@@ -144,26 +139,19 @@ def pause():
 @cli.command()
 def menu():
     """Shows a simple menu."""
-    menu = "main"
-    while True:
-        if menu == "main":
-            click.echo("Main menu:")
-            click.echo("  d: debug menu")
-            click.echo("  q: quit")
-            char = click.getchar()
-            if char == "d":
-                menu = "debug"
-            elif char == "q":
-                menu = "quit"
-            else:
-                click.echo("Invalid input")
-        elif menu == "debug":
-            click.echo("Debug menu")
-            click.echo("  b: back")
-            char = click.getchar()
-            if char == "b":
-                menu = "main"
-            else:
-                click.echo("Invalid input")
-        elif menu == "quit":
-            return
+    # Per menu: what to show, and where each key leads (None quits).
+    menus = {
+        "main": ("Main menu:\n  d: debug menu\n  q: quit", {"d": "debug", "q": None}),
+        "debug": ("Debug menu\n  b: back", {"b": "main"}),
+    }
+    current = "main"
+
+    while current:
+        text, keys = menus[current]
+        click.echo(text)
+        char = click.getchar()
+
+        if char in keys:
+            current = keys[char]
+        else:
+            click.echo("Invalid input")

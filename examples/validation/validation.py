@@ -4,8 +4,9 @@ import click
 
 
 def validate_count(ctx, param, value):
-    if value < 0 or value % 2 != 0:
+    if value < 0 or value % 2:
         raise click.BadParameter("Should be a positive, even integer.")
+
     return value
 
 
@@ -13,15 +14,19 @@ class URL(click.ParamType[urlparse.ParseResult]):
     name = "url"
 
     def convert(self, value, param, ctx) -> urlparse.ParseResult:
-        if not isinstance(value, tuple):
-            value = urlparse.urlparse(value)
-            if value.scheme not in ("http", "https"):
-                self.fail(
-                    f"invalid URL scheme ({value.scheme}). Only HTTP URLs are allowed",
-                    param,
-                    ctx,
-                )
-        return value
+        if isinstance(value, tuple):
+            return value
+
+        url = urlparse.urlparse(value)
+
+        if url.scheme not in ("http", "https"):
+            self.fail(
+                f"invalid URL scheme ({url.scheme}). Only HTTP URLs are allowed",
+                param,
+                ctx,
+            )
+
+        return url
 
 
 @click.command()
@@ -38,11 +43,12 @@ def cli(count, foo, url):
     through callbacks, through a custom type as well as by validating
     manually in the function.
     """
-    if foo is not None and foo != "wat":
+    if foo not in (None, "wat"):
         raise click.BadParameter(
             'If a value is provided it needs to be the value "wat".',
             param_hint=["--foo"],
         )
+
     click.echo(f"count: {count}")
     click.echo(f"foo: {foo}")
     click.echo(f"url: {url!r}")
