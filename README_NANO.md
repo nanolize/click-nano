@@ -4,15 +4,15 @@
 
 # click-nano
 
-[![nanolized by nanolize](https://img.shields.io/badge/nanolized_by-nanolize-76B900?style=flat&labelColor=050607)](https://nanolize.github.io/nanolize-project-page/)
+[![nanolized by nanolize](https://img.shields.io/badge/nanolized_by-nanolize-76B900?style=flat&labelColor=050607)](https://nvlabs.github.io/nanolize/)
 [![Upstream](https://img.shields.io/badge/upstream-pallets%2Fclick%40e38188e9-050607?style=flat&labelColor=16181B)](https://github.com/pallets/click/tree/e38188e9e205005d5af5f9e59df51904c984586a)
 [![Rewritten Tokens](https://img.shields.io/badge/rewritten_tokens-%E2%88%9239.1%25-76B900?style=flat&labelColor=050607)](#2-size--scope-breakdown)
 [![Behavior Checks](https://img.shields.io/badge/behavior_checks-102%2F102_pass-76B900?style=flat&labelColor=050607)](#3-verification--benchmarks)
 [![License](https://img.shields.io/badge/license-BSD--3--Clause-4C7614?style=flat&labelColor=050607)](LICENSE.txt)
 
-A [*nanolize*](https://nanolize.github.io/nanolize-project-page/) rewrite of [`pallets/click`](https://github.com/pallets/click/tree/e38188e9e205005d5af5f9e59df51904c984586a) at commit `e38188e9` — **39.1% fewer rewritten tokens** (`113,981 → 69,387`, excluding `uv.lock`; `−31.1%` code lines), keeping all **14 / 14 capabilities** and passing all **102 / 102 frozen behavior checks** (`3,178` test cases) and **2 / 2 installation checks**.
+A [*nanolize*](https://nvlabs.github.io/nanolize/) rewrite of [`pallets/click`](https://github.com/pallets/click/tree/e38188e9e205005d5af5f9e59df51904c984586a) at commit `e38188e9` — **39.1% fewer rewritten tokens** (`113,981 → 69,387`, excluding `uv.lock`; `−31.1%` code lines), keeping all **14 / 14 capabilities** and passing all **102 / 102 frozen behavior checks** (`3,178` test cases) and **2 / 2 installation checks**.
 
-> The original upstream README is preserved in [`README.md`](README.md). To inspect the exact rewrite diff against the upstream snapshot, run `git diff HEAD~1 HEAD`.
+> The original upstream README is preserved in [`README.md`](README.md). To inspect the exact rewrite diff against the upstream snapshot, run `git diff f1b5045d c47af700` (the upstream snapshot and the rewrite, the first two commits of this repository).
 
 ---
 
@@ -32,6 +32,7 @@ A [*nanolize*](https://nanolize.github.io/nanolize-project-page/) rewrite of [`p
 | **Installation Checks** | **2 / 2 passed** (build, install, import) |
 | **Performance Criteria** | Not measured (`performance=off`) |
 | **Run Status** | `completed_with_gaps` (see [Section 4](#4-verification-scope--known-gaps)) |
+| **Run Cost & Wall Time** | `$101.96` · `57min` |
 | **Harness & Agent** | *nanolize* (`main@e79de5dd`, v0.8.0) · Claude Fable 5.2 (`effort=high`, `scope=all`, `unattended=on`, `pair=on`, `parallel=on`, `untested=rewrite`) · `2026-12-02` |
 
 ---
@@ -59,6 +60,7 @@ Measured across source and configuration files (excluding tests; tiktoken `cl100
 | **Frozen behavior checks** | **102 / 102 pass** | `3,178` test cases (`39` designed test files + `10` scenario files with `307` cases under `tests/nanolize_contracts/`, plus migrated/retained upstream tests) |
 | **Installation checks** | **2 / 2 pass** | Package builds, installs, and imports `click` cleanly |
 | **Performance criteria** | Not measured | `performance=off` for the 2026-12-02 benchmark batch |
+| **Run cost & wall time** | `$101.96` · `57min` | End-to-end *nanolize* rewrite run (queueing not counted) |
 
 ---
 
@@ -130,15 +132,15 @@ python -m pytest tests
 - **Consolidated modules**: `src/click/_textwrap.py` was folded into the remaining Click modules (`28 → 27` rewritten code files, `13,913 → 9,584` lines, `−31.1%`).
 - **Non-functional repo files trimmed**: `.github/`, `.devcontainer/`, `.pre-commit-config.yaml`, `.readthedocs.yaml`, `CHANGES.md`, and `uv.lock` were removed during nanolization.
 - **Preserved documentation**: Upstream [`README.md`](README.md) is kept at the repository root with a top notice linking here, and [`LICENSE.txt`](LICENSE.txt) is preserved verbatim.
-- **Inspecting exact changes**: Commit 1 (`HEAD~1`) is the unmodified upstream snapshot at `e38188e9`; Commit 2 (`HEAD`) applies the nanolized rewrite and documentation.
+- **Inspecting exact changes**: Commit 1 (`f1b5045d`) is the unmodified upstream snapshot at `e38188e9`; Commit 2 (`c47af700`) applies the nanolized rewrite and documentation. Later commits change this document only.
 
 ---
 
 ## 7. About *nanolize*, License & Citation
 
-[*nanolize*](https://nanolize.github.io/nanolize-project-page/) rewrites a repository from scratch into a nano one — cutting code tokens while preserving selected behaviors under frozen verification.
+[*nanolize*](https://nvlabs.github.io/nanolize/) rewrites a repository from scratch into a nano one — cutting code tokens while preserving selected behaviors under frozen verification.
 
-- **Project Page**: [nanolize.github.io/nanolize-project-page/](https://nanolize.github.io/nanolize-project-page/)
+- **Project Page**: [nvlabs.github.io/nanolize/](https://nvlabs.github.io/nanolize/)
 - **Documentation**: [ggeeyyi.github.io/nanolize-docs/](https://ggeeyyi.github.io/nanolize-docs/)
 - **Organization**: [github.com/nanolize](https://github.com/nanolize)
 
