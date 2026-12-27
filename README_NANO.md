@@ -30,7 +30,7 @@ A [*nanolize*](https://nvlabs.github.io/nanolize/) rewrite of [`pallets/click`](
 | **Kept Verbatim** | `0` carried library files (`3` small example files unchanged) |
 | **Behavior Checks** | **102 / 102 passed** (`3,178` test cases; `39` designed test files + `10` scenario files with `307` cases; `79` nanolize test files under `tests/`) |
 | **Installation Checks** | **2 / 2 passed** (build, install, import) |
-| **Performance Criteria** | Not measured (`performance=off`) |
+| **Performance Criteria** | Not measured |
 | **Run Status** | `completed_with_gaps` (see [Section 4](#4-verification-scope--known-gaps)) |
 | **Rewrite cost and wall time** | `$101.96` · `57min` (excludes queue time) |
 
@@ -58,7 +58,7 @@ Measured across source and configuration files (excluding tests; tiktoken `cl100
 |---|---|---|
 | **Frozen behavior checks** | **102 / 102 pass** | `3,178` test cases (`39` designed test files + `10` scenario files with `307` cases under `tests/nanolize_contracts/`, plus migrated/retained upstream tests) |
 | **Installation checks** | **2 / 2 pass** | Package builds, installs, and imports `click` cleanly |
-| **Performance criteria** | Not measured | `performance=off` for the 2026-12-02 benchmark batch |
+| **Performance criteria** | Not measured | The rewrite checks did not measure speed. |
 
 ---
 
@@ -69,7 +69,7 @@ Measured across source and configuration files (excluding tests; tiktoken `cl100
 - **Recorded run gap (`completed_with_gaps`)**:
   - `original_checks_not_verified`: Of `503` original tests across `23` checks, `347` were kept verbatim, `101` migrated, `35` excluded with reason, and `20` left acceptance at conversion (`17` coupled to private/clock internals across `terminal-ui`, `decorators`, `commands`, plus `3` in `1` check left out for `private_structure`; `0` use only the public interface).
 - **Windows-only module**: `click._winconsole` (`windows-console` internal capability) asserts `sys.platform == "win32"` on Linux and was rewritten under `untested=rewrite` without Windows runtime execution.
-- **No performance checks**: Run executed with `performance=off`.
+- **Performance** — The verification suite did not measure performance.
 - **Advisory size target**: `60.88%` retained on unified non-lockfile files (`−39.1%`); raw job-reported ratio was `34.94%` due to upstream `uv.lock`.
 
 ---
