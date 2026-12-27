@@ -32,8 +32,7 @@ A [*nanolize*](https://nvlabs.github.io/nanolize/) rewrite of [`pallets/click`](
 | **Installation Checks** | **2 / 2 passed** (build, install, import) |
 | **Performance Criteria** | Not measured (`performance=off`) |
 | **Run Status** | `completed_with_gaps` (see [Section 4](#4-verification-scope--known-gaps)) |
-| **Run Cost & Wall Time** | `$101.96` · `57min` |
-| **Harness & Agent** | *nanolize* (`main@e79de5dd`, v0.8.0) · Claude Fable 5.2 (`effort=high`, `scope=all`, `unattended=on`, `pair=on`, `parallel=on`, `untested=rewrite`) · `2026-12-02` |
+| **Rewrite cost and wall time** | `$101.96` · `57min` (excludes queue time) |
 
 ---
 
@@ -60,7 +59,6 @@ Measured across source and configuration files (excluding tests; tiktoken `cl100
 | **Frozen behavior checks** | **102 / 102 pass** | `3,178` test cases (`39` designed test files + `10` scenario files with `307` cases under `tests/nanolize_contracts/`, plus migrated/retained upstream tests) |
 | **Installation checks** | **2 / 2 pass** | Package builds, installs, and imports `click` cleanly |
 | **Performance criteria** | Not measured | `performance=off` for the 2026-12-02 benchmark batch |
-| **Run cost & wall time** | `$101.96` · `57min` | End-to-end *nanolize* rewrite run (queueing not counted) |
 
 ---
 
